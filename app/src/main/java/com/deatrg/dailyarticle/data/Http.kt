@@ -1,9 +1,11 @@
 package com.deatrg.dailyarticle.data
 
+import okhttp3.Cache
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
 import org.json.JSONObject
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
@@ -26,8 +28,25 @@ object Http {
 
     private const val DEFAULT_TIMEOUT_MS = 15_000
 
+    private const val CACHE_SIZE_BYTES = 10L * 1024 * 1024
+
+    /**
+     * 磁盘响应缓存目录。由 [installCache] 在首次请求前装入（MainActivity.onCreate）。
+     * 原先装的 android.net.http.HttpResponseCache 只对 HttpURLConnection 生效，
+     * 迁移到 OkHttp 后一直是空转；这里换成 OkHttp 自己的 Cache。
+     */
+    @Volatile
+    private var cacheDir: File? = null
+
+    /** 安装磁盘响应缓存；必须在首次请求前调用一次。 */
+    fun installCache(dir: File) {
+        cacheDir = dir
+    }
+
     private val baseClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
+            // lazy 先于首次请求初始化，这里读到的一定是 installCache 装好的目录
+            .apply { cacheDir?.let { dir -> cache(Cache(dir, CACHE_SIZE_BYTES)) } }
             .connectTimeout(DEFAULT_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
             .readTimeout(DEFAULT_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
             .writeTimeout(DEFAULT_TIMEOUT_MS.toLong(), TimeUnit.MILLISECONDS)
@@ -65,10 +84,11 @@ object Http {
 
     /** 返回响应体文本；非 2xx 抛 [ArticleException.NetworkError]。 */
     fun get(url: String, desktopUa: Boolean = false, timeoutMs: Int = DEFAULT_TIMEOUT_MS): String {
+        // 不手动设 Accept-Encoding：交给 OkHttp 透明 gzip（与磁盘缓存配合也能正确处理），
+        // readBytes 里保留 magic bytes 兜底。
         val request = Request.Builder()
             .url(url)
             .header("User-Agent", if (desktopUa) UA_DESKTOP else UA)
-            .header("Accept-Encoding", "gzip")
             .header("Accept", "*/*")
             .build()
 
@@ -101,11 +121,8 @@ object Http {
     }
 
     /**
-     * 安全读取响应体：检查 GZIP magic bytes 后再解码，
-     * 避免 Content-Encoding 头与实际内容不匹配时崩溃。
-     *
-     * 说明：我们手动设置了 `Accept-Encoding: gzip`，OkHttp 的透明解压
-     * （只在调用方没手动设该头时生效）不会启动，所以这里必须手动解。
+     * 读取响应体。OkHttp 默认透明解压 gzip（见 [get] 里不手动设 Accept-Encoding），
+     * 这里保留 magic bytes 兜底：个别服务端会在未协商时直接回 gzip 内容。
      */
     private fun readBytes(response: Response): ByteArray {
         val bytes = response.body?.bytes() ?: return ByteArray(0)

@@ -12,18 +12,16 @@ import androidx.compose.material3.dynamicLightColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
+import com.deatrg.dailyarticle.data.Http
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // 系统自带 HTTP 响应缓存：带 Cache-Control 的源（古诗文 max-age=7200 等）
-        // 重复点「随机一篇」时直接读缓存，少开 radio，省流量也省电。
-        runCatching {
-            val cacheDir = java.io.File(cacheDir, "http")
-            if (android.net.http.HttpResponseCache.getInstalled() == null) {
-                android.net.http.HttpResponseCache.install(cacheDir, 10L * 1024 * 1024)
-            }
-        }
+        // OkHttp 磁盘响应缓存：带 Cache-Control 的源（古诗文 max-age=7200 等）
+        // 重复请求直接读缓存，少开 radio，省流量也省电。必须在首次请求前安装。
+        // （原来的 HttpResponseCache 只对 HttpURLConnection 生效，OkHttp 不读它。）
+        Http.installCache(File(cacheDir, "http"))
         enableEdgeToEdge()
         setContent { DailyAppTheme { DailyScreen() } }
     }
