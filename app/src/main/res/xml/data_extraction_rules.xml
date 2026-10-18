@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- API 31+ 的备份规则：文章缓存 DB 可由网络重建，不参与云备份 / 换机迁移；
+     阅读位置（SharedPreferences）保留，换机后仍能从原位置继续读。 -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="database" path="daily_article.db" />
+        <exclude domain="database" path="daily_article.db-journal" />
+        <exclude domain="database" path="daily_article.db-wal" />
+        <exclude domain="database" path="daily_article.db-shm" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="database" path="daily_article.db" />
+        <exclude domain="database" path="daily_article.db-journal" />
+        <exclude domain="database" path="daily_article.db-wal" />
+        <exclude domain="database" path="daily_article.db-shm" />
+    </device-transfer>
+</data-extraction-rules>
