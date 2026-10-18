@@ -24,10 +24,12 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
+import com.deatrg.dailyarticle.R
 import com.deatrg.dailyarticle.data.Article
 import com.deatrg.dailyarticle.data.Block
 
@@ -44,6 +46,12 @@ fun ArticleBody(
     onRandom: () -> Unit,
     randomLoading: Boolean,
 ) {
+    val context = LocalContext.current
+    // 限宽解码尺寸：源站横幅图常 2700px+，按屏宽解码即可，省 CPU/内存，也省电；
+    // Coil 磁盘缓存照常命中。只算一次，不在每个图片条目里重复读配置。
+    val maxImageSidePx = with(LocalDensity.current) {
+        LocalConfiguration.current.screenWidthDp.dp.toPx().toInt().coerceIn(1, 1080)
+    }
     Box(Modifier.fillMaxSize()) {
         SelectionContainer {
             LazyColumn(
@@ -99,16 +107,10 @@ fun ArticleBody(
                         }
 
                         is Block.Image -> {
-                            // 限宽解码：源站横幅图常 2700px+，按屏宽解码即可，
-                            // 省 CPU/内存，也省电；Coil 磁盘缓存照常命中。
-                            val context = LocalContext.current
-                            val screenPx = with(LocalDensity.current) {
-                                LocalConfiguration.current.screenWidthDp.dp.toPx().toInt()
-                            }
                             AsyncImage(
                                 model = ImageRequest.Builder(context)
                                     .data(b.url)
-                                    .size(screenPx.coerceIn(1, 1080))
+                                    .size(maxImageSidePx)
                                     .crossfade(true)
                                     .build(),
                                 contentDescription = b.caption.ifBlank { null },
@@ -139,7 +141,7 @@ fun ArticleBody(
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            "来源 · ${article.source}",
+                            stringResource(R.string.source_label, article.source),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.fillMaxWidth(),
@@ -154,11 +156,11 @@ fun ArticleBody(
                         onClick = onRandom,
                         enabled = !randomLoading,
                         modifier = Modifier.fillMaxWidth()
-                    ) { Text("读完了，随机一篇") }
+                    ) { Text(stringResource(R.string.action_random)) }
 
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        "每日一文",
+                        stringResource(R.string.app_name),
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         modifier = Modifier.fillMaxWidth(),

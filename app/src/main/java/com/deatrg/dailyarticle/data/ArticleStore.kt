@@ -29,13 +29,12 @@ interface ArticleStore {
     /** 加载上次在读的文章与阅读位置 */
     suspend fun loadLastRead(ctx: Context): Restored?
 
-    /** 更新阅读位置 */
+    /** 更新阅读位置（只写 SharedPreferences：高频小数据，apply() 异步落盘）。 */
     suspend fun saveScroll(ctx: Context, index: Int, offset: Int)
 
     /**
-     * 清除阅读位置（返回键退出时调用）。
-     * SP 部分同步 commit，DB 部分挂起写：调用方在 viewModelScope 里调即可，
-     * 位置的唯一真相来源是 SP，DB 的 scroll 列只是备份，异步落盘不影响下次从顶部读。
+     * 清除阅读位置（返回键退出时调用）。SP 同步 commit：调用方要用
+     * 不会被 Activity 销毁取消的作用域（AppModule.applicationScope）保证执行。
      */
     suspend fun clearScroll(ctx: Context)
 
@@ -151,22 +150,17 @@ class SqliteArticleStore(context: Context) : ArticleStore {
     }
 
     override suspend fun saveScroll(ctx: Context, index: Int, offset: Int) {
-        val id = currentArticleId ?: return
         sp.edit()
             .putInt(K_SCROLL_INDEX, index.coerceAtLeast(0))
             .putInt(K_SCROLL_OFFSET, offset)
             .apply()
-        updateScroll(id, index.coerceAtLeast(0), offset)
     }
 
     override suspend fun clearScroll(ctx: Context) {
-        val id = currentArticleId
         sp.edit()
             .putInt(K_SCROLL_INDEX, 0)
             .putInt(K_SCROLL_OFFSET, 0)
             .commit() // 同步写盘：Activity 即将销毁，SP 必须落盘
-        // DB 只是备份位置，挂起写即可（SP 才是真相来源）
-        if (id != null) updateScroll(id, 0, 0)
     }
 
     // ---------------- DB 原语 ----------------
@@ -180,12 +174,12 @@ class SqliteArticleStore(context: Context) : ArticleStore {
             put("source", row.source)
             put("blocks", row.blocks)
             put("cachedAt", row.cachedAt)
-            put("scrollIndex", 0)
-            put("scrollOffset", 0)
+            // scrollIndex/scrollOffset 列保留在表结构里兼容历史库，但不再写入：
+            // 位置真相在 SP（见 saveScroll），DB 里这两个列没有任何读取方。
             put("isDaily", if (row.isDaily) 1 else 0)
             put("date", row.date)
         }
-        // INSERT OR REPLACE：阅读位置真相在 SP，DB 的 scroll 列只是备份，置零即可。
+        // INSERT OR REPLACE：整行覆盖，scroll 列取表默认值 0。
         db.insertWithOnConflict("articles", null, values, SQLiteDatabase.CONFLICT_REPLACE)
     }
 
@@ -205,16 +199,7 @@ class SqliteArticleStore(context: Context) : ArticleStore {
         }
     }
 
-    private fun updateScroll(id: String, index: Int, offset: Int) {
-        val db = helper.writableDatabase
-        val values = ContentValues().apply {
-            put("scrollIndex", index)
-            put("scrollOffset", offset)
-        }
-        db.update("articles", values, "id = ?", arrayOf(id))
-    }
-
-    /** 删除 30 天前的缓存，防止随机文章无限堆积。最近的每日文章不受影响（兜底用）。 */
+    /** 删除 30 天前的缓存，防止随机文章无限堆积（兜底用的最近一篇每日文章不受影响）。 */
     private fun prune() {
         runCatching {
             helper.writableDatabase.delete(
