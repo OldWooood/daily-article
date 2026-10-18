@@ -3,6 +3,7 @@ package com.deatrg.dailyarticle.data
 import android.util.Log
 import java.time.LocalDate
 import kotlin.random.Random
+import kotlinx.coroutines.CancellationException
 
 /**
  * 文章源统一接口。实现类必须做到：抓不到内容就抛异常，绝不返回空文章，
@@ -60,15 +61,19 @@ class SourceChain(private val sources: List<ArticleSource>) {
     ): Article {
         val errors = mutableListOf<Throwable>()
         for (s in ordered) {
-            val result = runCatching { block(s) }
-            result.onSuccess {
+            try {
+                val article = block(s)
                 Log.i(TAG, "命中数据源: ${s.name}")
-                return it
+                return article
+            } catch (e: CancellationException) {
+                // 取消不是源失败：必须向上传播，否则换文后旧链会把剩下的源
+                // 全部真实请求一遍，还可能把 AllSourcesFailed 当成真实错误。
+                throw e
+            } catch (e: Throwable) {
+                // 关键：不能静默吞掉，否则主源常年失效也看不出来
+                Log.w(TAG, "数据源失败: ${s.name}", e)
+                errors.add(e)
             }
-            // 关键：不能静默吞掉，否则主源常年失效也看不出来
-            val e = result.exceptionOrNull()
-            Log.w(TAG, "数据源失败: ${s.name}", e)
-            if (e != null) errors.add(e)
         }
         val failed = ArticleException.AllSourcesFailed(errors.toList())
         Log.e(TAG, "全部数据源均失败", failed)

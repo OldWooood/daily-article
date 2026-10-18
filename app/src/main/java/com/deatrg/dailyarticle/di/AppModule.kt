@@ -14,12 +14,22 @@ import com.deatrg.dailyarticle.data.SanwenwangSource
 import com.deatrg.dailyarticle.data.SeventySecondsSource
 import com.deatrg.dailyarticle.data.SourceChain
 import com.deatrg.dailyarticle.data.ZhihuSource
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 
 /**
  * 极简 DI 容器：手动管理依赖图。
  * 后续可迁移到 Hilt/Koin，但当前规模下手动 DI 足够。
  */
 object AppModule {
+
+    /**
+     * 应用级作用域：只用于必须跑完的收尾任务（如返回键清阅读进度）。
+     * 这类任务不能挂在 viewModelScope 上：Activity finish() 时 viewModelScope
+     * 会被取消，异步清理有丢失窗口。
+     */
+    val applicationScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     @Volatile
     private var repository: ArticleRepository? = null
