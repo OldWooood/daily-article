@@ -55,8 +55,4 @@ class ArticleRepository(
 
     /** 清除阅读位置（挂起写，SP 部分同步落盘） */
     suspend fun clearScroll(ctx: Context) = withContext(Dispatchers.IO) { store.clearScroll(ctx) }
-
-    companion object {
-        private const val TAG = "DailyArticle"
-    }
 }
