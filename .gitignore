@@ -3,6 +3,7 @@
 build/
 local.properties
 .idea/
+.kotlin/
 .DS_Store
 captures/
 .externalNativeBuild/

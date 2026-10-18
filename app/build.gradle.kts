@@ -2,8 +2,8 @@ import java.io.FileInputStream
 import java.util.Properties
 
 plugins {
-    id("com.android.application")
-    id("org.jetbrains.kotlin.plugin.compose")
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.compose)
 }
 
 // 读取签名配置文件（key.properties 已被 .gitignore 忽略，不进仓库）
@@ -76,6 +76,12 @@ android {
 
     buildFeatures {
         buildConfig = true
+    }
+
+    // 单测跑在 JVM 上：SourceChain 里用到的 android.util.Log 等返回默认值，
+    // 而不是抛 "Method not mocked"。
+    testOptions {
+        unitTests.isReturnDefaultValues = true
     }
 }
 
