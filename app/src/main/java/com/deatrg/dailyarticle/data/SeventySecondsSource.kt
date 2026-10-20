@@ -18,9 +18,9 @@ class SeventySecondsSource : ArticleSource {
         // 近 365 天随机一天，避免长期只看到最近几条；
         // 单个日期缺数据时换一天重试，而不是让整个源失败。
         var last: Throwable = ArticleException.NetworkError("$name 没有可用日期")
-        repeat(5) {
+        repeat(3) {
             val days = Random.nextInt(365)
-            val result = runCatching { build(LocalDate.now().minusDays(days.toLong())) }
+            val result = runCatchingCancellable { build(LocalDate.now().minusDays(days.toLong())) }
             result.onSuccess { return it }
             last = result.exceptionOrNull() ?: last
         }
@@ -28,17 +28,17 @@ class SeventySecondsSource : ArticleSource {
     }
 
     /** 今天没数据（节假日/接口延迟）时往前找两天，保证 daily 稳定有文。 */
-    private fun dailyWithFallback(): Article {
+    private suspend fun dailyWithFallback(): Article {
         var last: Throwable = ArticleException.NetworkError("$name 没有可用日期")
         for (back in 0..2) {
-            val result = runCatching { build(LocalDate.now().minusDays(back.toLong())) }
+            val result = runCatchingCancellable { build(LocalDate.now().minusDays(back.toLong())) }
             result.onSuccess { return it }
             last = result.exceptionOrNull() ?: last
         }
         throw last
     }
 
-    private fun build(date: LocalDate): Article {
+    private suspend fun build(date: LocalDate): Article {
         val d = Http.getJson("$BASE?date=$date").optJSONObject("data")
             ?: throw ArticleException.ParseError(name, "data 字段缺失")
         val news = d.optJSONArray("news")

@@ -95,4 +95,54 @@ class SourceChainTest {
         val article = runBlocking { SourceChain(sources).random() }
         assertEquals("only", article.source)
     }
+
+    @Test
+    fun randomRetriesWhenMatchingExcludeTitle() {
+        var count = 0
+        val calls = mutableListOf<String>()
+        val sources = listOf(
+            FakeSource("s0", calls) {
+                count++
+                Article(
+                    title = if (count == 1) "旧文章" else "新文章",
+                    author = "作者",
+                    blocks = listOf(Block.Para("正文")),
+                    source = "s0",
+                )
+            }
+        )
+        val article = runBlocking { SourceChain(sources).random(excludeTitle = "旧文章") }
+        assertEquals("新文章", article.title)
+        assertEquals(2, calls.size)
+    }
+
+    @Test
+    fun tryPoolCapsRetriesAndPropagatesCancellation() {
+        val calls = mutableListOf<Int>()
+        val dummy = FakeSource("dummy", mutableListOf()) { articleFrom("dummy") }
+        val pool = (0 until 20).toList()
+
+        // 1. 超过 maxTries (默认 3) 即停，不会把 20 条全试一遍
+        assertThrows(ArticleException.NetworkError::class.java) {
+            runBlocking {
+                dummy.tryPool(pool, startIdx = 0) { item ->
+                    calls.add(item)
+                    throw ArticleException.NetworkError("fail $item")
+                }
+            }
+        }
+        assertEquals(listOf(0, 1, 2), calls)
+
+        // 2. 遇到 CancellationException 立即向上抛，不继续试下一条
+        calls.clear()
+        assertThrows(CancellationException::class.java) {
+            runBlocking {
+                dummy.tryPool(pool, startIdx = 0) { item ->
+                    calls.add(item)
+                    throw CancellationException("cancelled")
+                }
+            }
+        }
+        assertEquals(listOf(0), calls)
+    }
 }

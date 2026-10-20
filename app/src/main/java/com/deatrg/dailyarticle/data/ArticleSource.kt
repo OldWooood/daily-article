@@ -4,6 +4,7 @@ import android.util.Log
 import java.time.LocalDate
 import kotlin.random.Random
 import kotlinx.coroutines.CancellationException
+import org.jsoup.parser.Parser
 
 /**
  * 文章源统一接口。实现类必须做到：抓不到内容就抛异常，绝不返回空文章，
@@ -24,6 +25,54 @@ interface ArticleSource {
 }
 
 /**
+ * 协程友好的 [runCatching]：遇到 [CancellationException] 立即重抛，
+ * 避免源内降级循环把“用户取消”当成普通失败而继续请求剩余候选。
+ */
+internal inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
+    try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Result.failure(e)
+    }
+
+/**
+ * 从候选池 [pool] 的 [startIdx] 开始顺延尝试，最多试 [maxTries] 个条目，
+ * 避免单源详情大面积失效时把几十条候选全部串行请求一遍。
+ */
+internal suspend inline fun <T> ArticleSource.tryPool(
+    pool: List<T>,
+    startIdx: Int,
+    maxTries: Int = 3,
+    crossinline fetch: suspend (T) -> Article,
+): Article {
+    var last: Throwable = ArticleException.ParseError(name, "没有可用条目")
+    val tries = minOf(pool.size, maxTries)
+    for (offset in 0 until tries) {
+        val item = pool[Math.floorMod(startIdx + offset, pool.size)]
+        val result = runCatchingCancellable { fetch(item) }
+        result.onSuccess { return it }
+        last = result.exceptionOrNull() ?: last
+    }
+    throw last
+}
+
+private val BR_REGEX = Regex("<br\\s*/?>", RegexOption.IGNORE_CASE)
+private val TAG_REGEX = Regex("<[^>]+>")
+
+/** 将以 `<br>` 分行的 HTML 片段反转义并去标签，拆为非空段落文本列表。 */
+internal fun splitHtmlBrToParas(html: String): List<String> =
+    Parser.unescapeEntities(html.replace(BR_REGEX, "\n"), false)
+        .split("\n")
+        .map { it.replace(TAG_REGEX, "").trim() }
+        .filter { it.isNotEmpty() }
+
+/** 将 http:// URL 升级为 https://（用于支持 HTTPS 的源站图片与详情链接）。 */
+internal fun String.upgradeHttps(): String =
+    if (startsWith("http://")) "https://" + removePrefix("http://") else this
+
+/**
  * 故障转移链：按轮换后的顺序逐个尝试，第一个成功的结果胜出。
  * 各源均为独立域名，避免"一起挂"。
  *
@@ -42,9 +91,14 @@ class SourceChain(private val sources: List<ArticleSource>) {
         return firstSuccess(rotated(start)) { it.fetchDaily() }
     }
 
-    suspend fun random(): Article {
+    suspend fun random(excludeTitle: String? = null): Article {
         if (sources.isEmpty()) throw ArticleException.AllSourcesFailed(emptyList())
-        return firstSuccess(rotated(Random.nextInt(sources.size))) { it.fetchRandom() }
+        val first = firstSuccess(rotated(Random.nextInt(sources.size))) { it.fetchRandom() }
+        if (excludeTitle.isNullOrBlank() || first.title != excludeTitle) return first
+        // 偶发撞上当前正在读的同一篇时再抽一次；二次尝试失败则保留首次结果兜底
+        return runCatchingCancellable {
+            firstSuccess(rotated(Random.nextInt(sources.size))) { it.fetchRandom() }
+        }.getOrDefault(first)
     }
 
     /** 把链转一下使下标 start 的源排第一，其余顺序不变。 */

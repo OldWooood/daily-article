@@ -1,7 +1,6 @@
 package com.deatrg.dailyarticle.data
 
 import org.jsoup.Jsoup
-import org.jsoup.parser.Parser
 import java.time.LocalDate
 import kotlin.random.Random
 import kotlinx.coroutines.delay
@@ -19,12 +18,12 @@ class GushiwenSource : ArticleSource {
 
     override suspend fun fetchDaily(): Article {
         val pool = pool()
-        return detail(pool, Math.floorMod(LocalDate.now().dayOfYear, pool.size))
+        return tryPool(pool, Math.floorMod(LocalDate.now().dayOfYear, pool.size)) { fetchDetail(it) }
     }
 
     override suspend fun fetchRandom(): Article {
         val pool = pool()
-        return detail(pool, Random.nextInt(pool.size))
+        return tryPool(pool, Random.nextInt(pool.size)) { fetchDetail(it) }
     }
 
     /**
@@ -35,7 +34,7 @@ class GushiwenSource : ArticleSource {
     private suspend fun pool(): List<String> {
         var last: Throwable = ArticleException.NetworkError(LIST)
         repeat(3) { attempt ->
-            val result = runCatching { parsePool() }
+            val result = runCatchingCancellable { parsePool() }
             result.onSuccess { return it }
             last = result.exceptionOrNull() ?: last
             if (attempt < 2) delay(1000L * (1L shl attempt))
@@ -43,7 +42,7 @@ class GushiwenSource : ArticleSource {
         throw last
     }
 
-    private fun parsePool(): List<String> {
+    private suspend fun parsePool(): List<String> {
         val doc = Jsoup.parse(Http.get(LIST, desktopUa = true, timeoutMs = 10_000), LIST)
         val out = LinkedHashSet<String>()
         doc.select("a[href]").forEach {
@@ -54,19 +53,7 @@ class GushiwenSource : ArticleSource {
         return out.toList()
     }
 
-    /** 取详情；个别诗页改版时顺着池子往下试。 */
-    private fun detail(pool: List<String>, startIdx: Int): Article {
-        var last: Throwable = ArticleException.ParseError(name, "没有可用条目")
-        for (offset in pool.indices) {
-            val url = pool[(startIdx + offset) % pool.size]
-            val result = runCatching { fetchDetail(url) }
-            result.onSuccess { return it }
-            last = result.exceptionOrNull() ?: last
-        }
-        throw last
-    }
-
-    private fun fetchDetail(url: String): Article {
+    private suspend fun fetchDetail(url: String): Article {
         val page = Jsoup.parse(Http.get(url, desktopUa = true, timeoutMs = 10_000), url)
         val title = page.selectFirst("h1")?.text()?.trim().orEmpty()
         // p.source：<a>阎选</a> <a>〔五代〕</a>
@@ -79,12 +66,7 @@ class GushiwenSource : ArticleSource {
         val poem = page.selectFirst("div.contson")
             ?: throw ArticleException.ParseError(name, "正文容器未找到")
         // 原诗以 <br> 分行：按 br 切行，每行一段
-        val html = poem.html().replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
-        val blocks = Parser.unescapeEntities(html, false)
-            .split("\n")
-            .map { it.replace(Regex("<[^>]+>"), "").trim() }
-            .filter { it.isNotEmpty() }
-            .map { Block.Para(it) }
+        val blocks = splitHtmlBrToParas(poem.html()).map { Block.Para(it) }
         if (blocks.isEmpty()) throw ArticleException.EmptyContent(name)
         return Article(title.ifBlank { "古诗文" }, author, blocks, name)
     }

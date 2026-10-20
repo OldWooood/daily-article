@@ -20,25 +20,32 @@ class ArticleRepository(
      */
     suspend fun getDaily(ctx: Context): Article = withContext(Dispatchers.IO) {
         // 1. 今天缓存命中
-        store.loadDailyToday(ctx)?.let { return@withContext it }
+        store.loadDailyToday(ctx)?.let {
+            store.saveLastRead(ctx, it, isRandom = false)
+            return@withContext it
+        }
 
-        // 2. 走源链
+        // 2. 走源链（saveDaily 内部已同步更新 lastRead 状态，无需重复落盘）
         val article = chain.daily()
         store.saveDaily(ctx, article)
-        store.saveLastRead(ctx, article, isRandom = false)
         article
     }
 
-    /** 仅检查今日缓存，不触发网络请求 */
+    /** 仅检查今日缓存，不触发网络请求；命中时同步更新在读状态 */
     suspend fun loadDailyToday(ctx: Context): Article? =
-        withContext(Dispatchers.IO) { store.loadDailyToday(ctx) }
+        withContext(Dispatchers.IO) {
+            store.loadDailyToday(ctx)?.also {
+                store.saveLastRead(ctx, it, isRandom = false)
+            }
+        }
 
-    /** 获取随机文章：直接走源链 */
-    suspend fun getRandom(ctx: Context): Article = withContext(Dispatchers.IO) {
-        val article = chain.random()
-        store.saveLastRead(ctx, article, isRandom = true)
-        article
-    }
+    /** 获取随机文章：直接走源链，尽量避开当前正在读的同一篇 */
+    suspend fun getRandom(ctx: Context, excludeTitle: String? = null): Article =
+        withContext(Dispatchers.IO) {
+            val article = chain.random(excludeTitle)
+            store.saveLastRead(ctx, article, isRandom = true)
+            article
+        }
 
     /** 加载上次在读的文章 */
     suspend fun loadLastRead(ctx: Context): ArticleStore.Restored? =

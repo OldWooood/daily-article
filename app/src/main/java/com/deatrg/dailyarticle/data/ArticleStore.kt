@@ -79,9 +79,10 @@ class SqliteArticleStore(context: Context) : ArticleStore {
 
     override suspend fun saveDaily(ctx: Context, a: Article) {
         val today = LocalDate.now().toString()
+        val id = "daily_$today"
         upsert(
             ArticleRow(
-                id = "daily_$today",
+                id = id,
                 title = a.title,
                 author = a.author,
                 source = a.source,
@@ -91,6 +92,13 @@ class SqliteArticleStore(context: Context) : ArticleStore {
                 date = today,
             )
         )
+        sp.edit()
+            .putString(K_CURRENT_ID, id)
+            .putString(K_LAST_DATE, today)
+            .putBoolean(K_LAST_RANDOM, false)
+            .putInt(K_SCROLL_INDEX, 0)
+            .putInt(K_SCROLL_OFFSET, 0)
+            .apply()
         prune()
     }
 
@@ -112,28 +120,34 @@ class SqliteArticleStore(context: Context) : ArticleStore {
     }
 
     override suspend fun saveLastRead(ctx: Context, a: Article, isRandom: Boolean) {
-        val id = a.id()
+        val today = LocalDate.now().toString()
+        val dailyId = "daily_$today"
+        // 若是当日文章且 daily_ 行已存在，直接复用该主键，避免同一篇序列化与落盘两份
+        val reuseDailyRow = !isRandom && queryById(dailyId) != null
+        val id = if (reuseDailyRow) dailyId else a.id()
         sp.edit()
             .putString(K_CURRENT_ID, id)
-            .putString(K_LAST_DATE, LocalDate.now().toString())
+            .putString(K_LAST_DATE, today)
             .putBoolean(K_LAST_RANDOM, isRandom)
             .putInt(K_SCROLL_INDEX, 0)
             .putInt(K_SCROLL_OFFSET, 0)
             .apply()
-        // 同时存入 DB 以便跨天恢复
-        upsert(
-            ArticleRow(
-                id = id,
-                title = a.title,
-                author = a.author,
-                source = a.source,
-                blocks = encode(a),
-                cachedAt = System.currentTimeMillis(),
-                isDaily = false,
-                date = LocalDate.now().toString(),
+        if (!reuseDailyRow) {
+            // 同时存入 DB 以便跨天恢复
+            upsert(
+                ArticleRow(
+                    id = id,
+                    title = a.title,
+                    author = a.author,
+                    source = a.source,
+                    blocks = encode(a),
+                    cachedAt = System.currentTimeMillis(),
+                    isDaily = false,
+                    date = today,
+                )
             )
-        )
-        prune()
+            prune()
+        }
     }
 
     override suspend fun loadLastRead(ctx: Context): ArticleStore.Restored? {
@@ -199,11 +213,15 @@ class SqliteArticleStore(context: Context) : ArticleStore {
         }
     }
 
-    /** 删除 30 天前的缓存，防止随机文章无限堆积（兜底用的最近一篇每日文章不受影响）。 */
+    /** 删除 30 天前的缓存，防止随机文章无限堆积（兜底用的最近一篇每日文章与当前在读文章不受影响）。 */
     private fun prune() {
         runCatching {
+            val cutoff = (System.currentTimeMillis() - RETENTION_MS).toString()
+            val keepCurrent = currentArticleId.orEmpty()
             helper.writableDatabase.delete(
-                "articles", "cachedAt < ?", arrayOf((System.currentTimeMillis() - RETENTION_MS).toString())
+                "articles",
+                "cachedAt < ? AND id != ? AND id != COALESCE((SELECT id FROM articles WHERE isDaily = 1 ORDER BY cachedAt DESC LIMIT 1), '')",
+                arrayOf(cutoff, keepCurrent),
             )
         }
     }

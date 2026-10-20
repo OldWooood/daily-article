@@ -1,7 +1,6 @@
 package com.deatrg.dailyarticle.data
 
 import org.jsoup.Jsoup
-import org.jsoup.parser.Parser
 import java.time.LocalDate
 import kotlin.random.Random
 
@@ -25,22 +24,21 @@ class ChinawriterSource : ArticleSource {
 
     override suspend fun fetchDaily(): Article {
         val pool = pool()
-        return detail(pool, Math.floorMod(LocalDate.now().dayOfYear, pool.size))
+        return tryPool(pool, Math.floorMod(LocalDate.now().dayOfYear, pool.size)) { fetchDetail(it) }
     }
 
     override suspend fun fetchRandom(): Article {
         val pool = pool()
-        return detail(pool, Random.nextInt(pool.size))
+        return tryPool(pool, Random.nextInt(pool.size)) { fetchDetail(it) }
     }
 
     /** 新作品首页的 n1 详情链接成池；失败直接抛，交给 SourceChain 切备源。 */
-    private fun pool(): List<String> {
+    private suspend fun pool(): List<String> {
         val doc = Jsoup.parse(Http.get(LIST, desktopUa = true), LIST)
         val out = LinkedHashSet<String>()
         doc.select("a[href]").forEach {
-            var href = it.attr("abs:href").substringBefore("#").trim()
+            val href = it.attr("abs:href").substringBefore("#").trim().upgradeHttps()
             if ("/n1/" !in href || !href.endsWith(".html")) return@forEach
-            if (href.startsWith("http://")) href = "https://" + href.removePrefix("http://")
             if (!href.startsWith("https://www.chinawriter.com.cn/n1/")) return@forEach
             if (href in POOL_EXCLUDE) return@forEach
             out.add(href)
@@ -49,19 +47,7 @@ class ChinawriterSource : ArticleSource {
         return out.toList()
     }
 
-    /** 取详情；个别页面改版时顺着池子往下试。 */
-    private fun detail(pool: List<String>, startIdx: Int): Article {
-        var last: Throwable = ArticleException.ParseError(name, "没有可用条目")
-        for (offset in pool.indices) {
-            val url = pool[(startIdx + offset) % pool.size]
-            val result = runCatching { fetchDetail(url) }
-            result.onSuccess { return it }
-            last = result.exceptionOrNull() ?: last
-        }
-        throw last
-    }
-
-    private fun fetchDetail(url: String): Article {
+    private suspend fun fetchDetail(url: String): Article {
         val page = Jsoup.parse(Http.get(url, desktopUa = true), url)
         val title = page.selectFirst("h6.end_tit em")?.text()?.trim()
             ?: page.selectFirst("h1")?.text()?.trim()
@@ -74,25 +60,25 @@ class ChinawriterSource : ArticleSource {
             ?: throw ArticleException.ParseError(name, "正文容器未找到")
 
         val blocks = mutableListOf<Block>()
-        for (el in body.select("p, h2, h3")) {
-            if (el.tagName() == "h2" || el.tagName() == "h3") {
-                el.text().trim().takeIf { it.isNotEmpty() }?.let { blocks.add(Block.Subhead(it)) }
-                continue
+        // 按 DOM 顺序遍历标题、段落与插图，保证图文在文中的位置不错乱
+        for (el in body.select("h2, h3, p, img")) {
+            when (el.tagName()) {
+                "img" -> {
+                    val src = el.attr("abs:src").ifEmpty { el.attr("src") }.trim().upgradeHttps()
+                    if (src.isNotBlank()) blocks.add(Block.Image(src, el.attr("alt").trim()))
+                }
+
+                "h2", "h3" -> el.text().trim().takeIf { it.isNotEmpty() }
+                    ?.let { blocks.add(Block.Subhead(it)) }
+
+                else -> {
+                    // 诗歌页一段内用 <br> 分行：按行拆成多段
+                    splitHtmlBrToParas(el.html()).forEach { blocks.add(Block.Para(it)) }
+                }
             }
-            // 诗歌页一段内用 <br> 分行：按行拆成多段
-            val html = el.html().replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
-            Parser.unescapeEntities(html, false)
-                .split("\n")
-                .map { it.replace(Regex("<[^>]+>"), "").trim() }
-                .filter { it.isNotEmpty() }
-                .forEach { blocks.add(Block.Para(it)) }
-        }
-        body.select("img").forEach {
-            val src = it.attr("abs:src").ifEmpty { it.attr("src") }
-            if (src.isNotBlank()) blocks.add(Block.Image(src))
         }
         // 抓到页面但正文为空也算解析失败，必须抛异常进备源
-        if (blocks.isEmpty()) throw ArticleException.EmptyContent(name)
+        if (blocks.none { it is Block.Para }) throw ArticleException.EmptyContent(name)
         return Article(title.ifEmpty { "中国作家网" }, author, blocks, name)
     }
 
@@ -103,7 +89,7 @@ class ChinawriterSource : ArticleSource {
     private fun parseAuthor(info: String): String {
         var s = info.substringAfter("|", "").trim()
         if (s.isEmpty()) return ""
-        s = s.replace(Regex("\\d{4}年\\d{1,2}月\\d{1,2}日.*"), "").trim()
+        s = s.replace(DATE_TAIL_REGEX, "").trim()
         // 剩下的如果还是"来源：xxx"说明竖线前才是来源、竖线后无作者
         if (s.startsWith("来源")) return ""
         return s
@@ -111,6 +97,7 @@ class ChinawriterSource : ArticleSource {
 
     private companion object {
         const val LIST = "https://www.chinawriter.com.cn/404015/index.html"
+        val DATE_TAIL_REGEX = Regex("\\d{4}年\\d{1,2}月\\d{1,2}日.*")
 
         /** 页脚许可证页等非文章 n1 链接，建池时排除。 */
         val POOL_EXCLUDE = setOf(

@@ -1,6 +1,10 @@
 package com.deatrg.dailyarticle.data
 
 import android.util.Log
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import org.jsoup.Jsoup
 import java.time.LocalDate
 import kotlin.random.Random
@@ -16,56 +20,52 @@ class DuwenzhangSource : ArticleSource {
 
     override suspend fun fetchDaily(): Article {
         val pool = pool()
-        return detail(pool, Math.floorMod(LocalDate.now().dayOfYear, pool.size))
+        return tryPool(pool, Math.floorMod(LocalDate.now().dayOfYear, pool.size)) { fetchDetail(it) }
     }
 
     override suspend fun fetchRandom(): Article {
         val pool = pool()
-        return detail(pool, Random.nextInt(pool.size))
+        return tryPool(pool, Random.nextInt(pool.size)) { fetchDetail(it) }
     }
 
-    /** 美文 + 散文两个列表页的 /wenzhang/ 文章链接去重成池。 */
-    private fun pool(): List<String> {
-        val out = LinkedHashSet<String>()
+    /** 美文 + 散文两个列表页并行拉取，将 /wenzhang/ 文章链接去重成池。 */
+    private suspend fun pool(): List<String> = coroutineScope {
         var last: Throwable? = null
-        for (list in LISTS) {
-            val result = runCatching {
-                val doc = Jsoup.parse(Http.get(list, timeoutMs = 10_000), list)
-                doc.select("a[href]").forEach {
-                    val href = it.attr("abs:href").substringBefore("#")
-                    if ("/wenzhang/" in href && href.endsWith(".html")) out.add(href)
+        val results = LISTS.map { list ->
+            async(Dispatchers.IO) {
+                runCatchingCancellable {
+                    val doc = Jsoup.parse(Http.get(list, timeoutMs = 10_000), list)
+                    doc.select("a[href]").mapNotNull {
+                        val href = it.attr("abs:href").substringBefore("#")
+                        if ("/wenzhang/" in href && href.endsWith(".html")) href else null
+                    }
+                }.onFailure {
+                    Log.w(TAG, "列表页失败: $list", it)
                 }
             }
-            result.exceptionOrNull()?.let {
-                Log.w(TAG, "列表页失败: $list", it)
-                last = it
-            }
+        }.awaitAll()
+        val out = LinkedHashSet<String>()
+        for (r in results) {
+            val links = r.getOrNull()
+            if (links != null) out.addAll(links)
+            else r.exceptionOrNull()?.let { last = it }
         }
         // 一个都没抓到且全是请求失败：抛原始异常，别报"列表为空"误导排查
-        if (out.isEmpty() && last != null) throw last!!
-        if (out.isEmpty()) throw ArticleException.EmptyContent(name)
-        return out.toList()
-    }
-
-    /** 取详情；个别文章删除/改版时顺着池子往下试。 */
-    private fun detail(pool: List<String>, startIdx: Int): Article {
-        var last: Throwable = ArticleException.ParseError(name, "没有可用条目")
-        for (offset in pool.indices) {
-            val url = pool[(startIdx + offset) % pool.size]
-            val result = runCatching { fetchDetail(url) }
-            result.onSuccess { return it }
-            last = result.exceptionOrNull() ?: last
+        if (out.isEmpty()) {
+            val e = last
+            if (e != null) throw e
+            throw ArticleException.EmptyContent(name)
         }
-        throw last
+        out.toList()
     }
 
-    private fun fetchDetail(url: String): Article {
+    private suspend fun fetchDetail(url: String): Article {
         val page = Jsoup.parse(Http.get(url, timeoutMs = 10_000), url)
         val title = page.selectFirst("h1")?.text()?.trim().orEmpty()
         // td.author：作者：<a>朋谊</a> 来源：…；老文章作者链接常为空，退到纯文本正则
         val authorCell = page.selectFirst("td.author")
         val author = authorCell?.selectFirst("a")?.text()?.trim().takeUnless { it.isNullOrEmpty() }
-            ?: Regex("作者：\\s*(\\S+)").find(authorCell?.text().orEmpty())
+            ?: AUTHOR_REGEX.find(authorCell?.text().orEmpty())
                 ?.groupValues?.getOrNull(1).orEmpty()
                 // 作者缺失时别把"来源：/时间："当成名字
                 .takeUnless { it.contains("：") || it.contains(":") }.orEmpty()
@@ -76,7 +76,7 @@ class DuwenzhangSource : ArticleSource {
         // 站内用大写 <P>，Jsoup 会归一成小写，直接选 p 即可
         for (el in body.select("p, img")) {
             when (el.tagName()) {
-                "img" -> el.attr("abs:src").ifBlank { el.attr("src") }
+                "img" -> el.attr("abs:src").ifBlank { el.attr("src") }.trim().upgradeHttps()
                     .takeIf { it.startsWith("http") }
                     ?.let { blocks.add(Block.Image(it, el.attr("alt"))) }
                 else -> el.text().trim().takeIf { it.isNotEmpty() }
@@ -89,6 +89,7 @@ class DuwenzhangSource : ArticleSource {
 
     private companion object {
         const val TAG = "DailyArticle"
+        val AUTHOR_REGEX = Regex("作者：\\s*(\\S+)")
         val LISTS = listOf(
             "https://www.duwenzhang.com/meiwen.html",
             "https://www.duwenzhang.com/sanwen.html",

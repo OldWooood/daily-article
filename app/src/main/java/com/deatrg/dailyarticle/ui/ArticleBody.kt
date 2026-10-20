@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.text.selection.DisableSelection
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
@@ -84,7 +85,17 @@ fun ArticleBody(
                     Spacer(Modifier.height(16.dp))
                 }
 
-                itemsIndexed(article.blocks, key = { index, _ -> index }) { _, b ->
+                itemsIndexed(
+                    items = article.blocks,
+                    key = { index, _ -> index },
+                    contentType = { _, b ->
+                        when (b) {
+                            is Block.Para -> 0
+                            is Block.Subhead -> 1
+                            is Block.Image -> 2
+                        }
+                    },
+                ) { _, b ->
                     when (b) {
                         is Block.Subhead -> {
                             Spacer(Modifier.height(8.dp))
@@ -135,38 +146,40 @@ fun ArticleBody(
                     }
                 }
 
-                item(key = "footer") {
-                    if (article.source.isNotBlank()) {
-                        Spacer(Modifier.height(12.dp))
-                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                item(key = "footer", contentType = "footer") {
+                    DisableSelection {
+                        if (article.source.isNotBlank()) {
+                            Spacer(Modifier.height(12.dp))
+                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                stringResource(R.string.source_label, article.source),
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.fillMaxWidth(),
+                                textAlign = TextAlign.Center,
+                            )
+                        }
+
+                        Spacer(Modifier.height(36.dp))
+
+                        // 全 App 唯一的操作按钮，出现在正文末尾
+                        Button(
+                            onClick = onRandom,
+                            enabled = !randomLoading,
+                            modifier = Modifier.fillMaxWidth()
+                        ) { Text(stringResource(R.string.action_random)) }
+
                         Spacer(Modifier.height(8.dp))
                         Text(
-                            stringResource(R.string.source_label, article.source),
+                            stringResource(R.string.app_name),
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.fillMaxWidth(),
                             textAlign = TextAlign.Center,
                         )
+                        Spacer(Modifier.height(16.dp))
                     }
-
-                    Spacer(Modifier.height(36.dp))
-
-                    // 全 App 唯一的操作按钮，出现在正文末尾
-                    Button(
-                        onClick = onRandom,
-                        enabled = !randomLoading,
-                        modifier = Modifier.fillMaxWidth()
-                    ) { Text(stringResource(R.string.action_random)) }
-
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        stringResource(R.string.app_name),
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.fillMaxWidth(),
-                        textAlign = TextAlign.Center,
-                    )
-                    Spacer(Modifier.height(16.dp))
                 }
             } // LazyColumn
         } // SelectionContainer

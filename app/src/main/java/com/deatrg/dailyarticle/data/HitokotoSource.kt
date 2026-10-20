@@ -25,7 +25,7 @@ class HitokotoSource(
         return types[idx]
     }
 
-    private fun fetch(type: String): Article {
+    private suspend fun fetch(type: String): Article {
         val o = Http.getJson("https://v1.hitokoto.cn/?c=$type&encode=json")
         val sentence = o.optString("hitokoto").trim()
         if (sentence.isEmpty()) throw ArticleException.EmptyContent(name)

@@ -21,12 +21,12 @@ class SanwenwangSource : ArticleSource {
 
     override suspend fun fetchDaily(): Article {
         val pool = pool()
-        return detail(pool, Math.floorMod(LocalDate.now().dayOfYear, pool.size))
+        return tryPool(pool, Math.floorMod(LocalDate.now().dayOfYear, pool.size)) { fetchDetail(it) }
     }
 
     override suspend fun fetchRandom(): Article {
         val pool = pool()
-        return detail(pool, Random.nextInt(pool.size))
+        return tryPool(pool, Random.nextInt(pool.size)) { fetchDetail(it) }
     }
 
     /**
@@ -37,7 +37,7 @@ class SanwenwangSource : ArticleSource {
         var last: Throwable? = null
         val results = CATEGORIES.map { cat ->
             async(Dispatchers.IO) {
-                runCatching {
+                runCatchingCancellable {
                     val doc = Jsoup.parse(Http.get("$BASE$cat", desktopUa = true, timeoutMs = 10_000), BASE)
                     doc.select("a[href]").mapNotNull { it.attr("abs:href") }
                         .filter { it.startsWith("$BASE$cat") && it.endsWith(".html") }
@@ -62,19 +62,7 @@ class SanwenwangSource : ArticleSource {
         distinct
     }
 
-    /** 取详情；个别文章下线/改版时顺着池子往下试。 */
-    private fun detail(pool: List<String>, startIdx: Int): Article {
-        var last: Throwable = ArticleException.ParseError(name, "没有可用条目")
-        for (offset in pool.indices) {
-            val url = pool[(startIdx + offset) % pool.size]
-            val result = runCatching { fetchDetail(url) }
-            result.onSuccess { return it }
-            last = result.exceptionOrNull() ?: last
-        }
-        throw last
-    }
-
-    private fun fetchDetail(url: String): Article {
+    private suspend fun fetchDetail(url: String): Article {
         val page = Jsoup.parse(Http.get(url, desktopUa = true, timeoutMs = 10_000), url)
         val title = page.selectFirst("div.title h1")?.text()?.trim()
             ?: page.selectFirst("h1")?.text()?.trim().orEmpty()
@@ -88,7 +76,7 @@ class SanwenwangSource : ArticleSource {
         val blocks = mutableListOf<Block>()
         for (el in body.select("h2, h3, p, img")) {
             when (el.tagName()) {
-                "img" -> el.attr("abs:src").ifBlank { el.attr("src") }
+                "img" -> el.attr("abs:src").ifBlank { el.attr("src") }.trim().upgradeHttps()
                     .takeIf { it.startsWith("http") }
                     ?.let { blocks.add(Block.Image(it, el.attr("alt"))) }
                 "h2", "h3" -> el.text().trim().takeIf { it.isNotEmpty() }

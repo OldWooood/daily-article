@@ -16,26 +16,40 @@ class OneSource : ArticleSource {
 
     private data class Item(val id: String, val title: String, val author: String)
 
+    @Volatile
+    private var cachedPool: List<Item>? = null
+
     override suspend fun fetchDaily(): Article {
         val pool = pool()
         // 按 dayOfYear 取模，同一天命中同一篇
         val idx = Math.floorMod(LocalDate.now().dayOfYear, pool.size)
-        return essay(pool, idx)
+        return tryPool(pool, idx) { fetchEssay(it) }
     }
 
     override suspend fun fetchRandom(): Article {
         val pool = pool()
-        return essay(pool, Random.nextInt(pool.size))
+        return tryPool(pool, Random.nextInt(pool.size)) { fetchEssay(it) }
     }
 
-    /** 抓 3 页约 30 篇做候选池；单页失败不影响已有成果。 */
-    private fun pool(): List<Item> {
+    /**
+     * 抓 3 页约 30 篇做候选池；单页失败不影响已有成果。
+     * ONE 内容库已冻结归档，进程内缓存候选池即可，避免每次换文串行跑 3 次列表请求。
+     */
+    private suspend fun pool(): List<Item> {
+        cachedPool?.let { if (it.isNotEmpty()) return it }
         val out = mutableListOf<Item>()
         var cursor = "0"
-        repeat(PAGES) {
-            val arr = Http.getJson("$LIST_BASE/more/$cursor").optJSONArray("data")
-                ?: throw ArticleException.ParseError(name, "列表字段缺失")
-            if (arr.length() == 0) return@repeat
+        var lastError: Throwable? = null
+        for (page in 0 until PAGES) {
+            val result = runCatchingCancellable {
+                Http.getJson("$LIST_BASE/more/$cursor").optJSONArray("data")
+                    ?: throw ArticleException.ParseError(name, "列表字段缺失")
+            }
+            val arr = result.getOrElse {
+                lastError = it
+                break
+            }
+            if (arr.length() == 0) break
             for (i in 0 until arr.length()) {
                 val o = arr.optJSONObject(i) ?: continue
                 val id = o.optString("item_id")
@@ -49,29 +63,15 @@ class OneSource : ArticleSource {
                     )
                 }
             }
-            cursor = arr.optJSONObject(arr.length() - 1)?.optString("id").orEmpty()
-                .ifBlank { cursor }
+            val nextCursor = arr.optJSONObject(arr.length() - 1)?.optString("id").orEmpty()
+            if (nextCursor.isBlank() || nextCursor == cursor) break
+            cursor = nextCursor
         }
-        if (out.isEmpty()) throw ArticleException.EmptyContent(name)
-        return out
+        if (out.isEmpty()) throw (lastError ?: ArticleException.EmptyContent(name))
+        return out.also { cachedPool = it }
     }
 
-    /**
-     * 取详情。列表里可能混入已下线的 item_id（详情接口直接 404），
-     * 这时顺着候选池往下试，而不是让整个源失败。
-     */
-    private fun essay(pool: List<Item>, startIdx: Int): Article {
-        var last: Throwable = ArticleException.ParseError(name, "没有可用条目")
-        for (offset in pool.indices) {
-            val item = pool[(startIdx + offset) % pool.size]
-            val result = runCatching { fetchEssay(item) }
-            result.onSuccess { return it }
-            last = result.exceptionOrNull() ?: last
-        }
-        throw last
-    }
-
-    private fun fetchEssay(item: Item): Article {
+    private suspend fun fetchEssay(item: Item): Article {
         val d = Http.getJson("$ESSAY_BASE/${item.id}").optJSONObject("data")
             ?: throw ArticleException.ParseError(name, "详情字段缺失: ${item.id}")
         val title = d.optString("hp_title").ifBlank { item.title }.ifBlank { "ONE·一个" }
@@ -79,24 +79,27 @@ class OneSource : ArticleSource {
         val content = d.optString("hp_content")
 
         val blocks = mutableListOf<Block>()
-        // 传 baseUri 让 abs:src 能补全正文里的相对图片路径
+        // 传 baseUri 让 abs:src 能补全正文里的相对图片路径，并按文档流顺序提取段落与插图
         val body = Jsoup.parseBodyFragment(content, ESSAY_BASE)
-        body.select("img").forEach { img ->
-            val src = img.attr("abs:src").ifBlank { img.attr("src") }
-            if (src.isNotBlank()) blocks.add(Block.Image(src))
+        for (el in body.select("h2, h3, p, img")) {
+            when (el.tagName()) {
+                "img" -> {
+                    val src = el.attr("abs:src").ifBlank { el.attr("src") }.trim()
+                    if (src.isNotBlank()) blocks.add(Block.Image(src, el.attr("alt").trim()))
+                }
+
+                "h2", "h3" -> el.text().trim().takeIf { it.isNotEmpty() }
+                    ?.let { blocks.add(Block.Subhead(it)) }
+
+                else -> el.text().trim().takeIf { it.isNotEmpty() }
+                    ?.let { blocks.add(Block.Para(it)) }
+            }
         }
-        // hp_content 多为 <p> 包裹，直接取 p；不足时按 <br> 切分兜底
-        val paras = body.select("p").map { it.text().trim() }.filter { it.isNotEmpty() }
-        if (paras.isEmpty()) {
-            content.replace(Regex("<br\\s*/?>", RegexOption.IGNORE_CASE), "\n")
-                .split("\n")
-                .map { it.replace(Regex("<[^>]+>"), "").trim() }
-                .filter { it.isNotEmpty() }
-                .forEach { blocks.add(Block.Para(it)) }
-        } else {
-            paras.forEach { blocks.add(Block.Para(it)) }
+        // hp_content 偶尔不用 <p> 包裹而直接用 <br> 分行，按 <br> 切分兜底
+        if (blocks.none { it is Block.Para }) {
+            splitHtmlBrToParas(content).forEach { blocks.add(Block.Para(it)) }
         }
-        if (blocks.isEmpty()) throw ArticleException.EmptyContent(name)
+        if (blocks.none { it is Block.Para }) throw ArticleException.EmptyContent(name)
         return Article(title, author, blocks, name)
     }
 

@@ -1,6 +1,9 @@
 package com.deatrg.dailyarticle.data
 
+import kotlinx.coroutines.suspendCancellableCoroutine
 import okhttp3.Cache
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -10,9 +13,11 @@ import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPInputStream
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 
 /**
- * 基于 OkHttp 的 HTTP 客户端：连接池复用、单次应用层重试、安全 GZIP 解码。
+ * 基于 OkHttp 的 HTTP 客户端：连接池复用、单次应用层重试、安全 GZIP 解码、协程可取消。
  *
  * 注意：不在这里做证书固定（CertificatePinner）。Pinner 只是系统信任校验通过后
  * 的额外校验，修不好“老系统缺根证书”的握手失败，反而会在 CA 轮换时让主源永久
@@ -29,6 +34,12 @@ object Http {
     private const val DEFAULT_TIMEOUT_MS = 15_000
 
     private const val CACHE_SIZE_BYTES = 10L * 1024 * 1024
+
+    private val HEADER_CHARSET_REGEX =
+        Regex("charset\\s*=\\s*[\"']?([\\w-]+)", RegexOption.IGNORE_CASE)
+
+    private val META_CHARSET_REGEX =
+        Regex("<meta[^>]+charset\\s*=\\s*[\"']?([\\w-]+)", RegexOption.IGNORE_CASE)
 
     /**
      * 磁盘响应缓存目录。由 [installCache] 在首次请求前装入（MainActivity.onCreate）。
@@ -82,8 +93,15 @@ object Http {
         }
     }
 
-    /** 返回响应体文本；非 2xx 抛 [ArticleException.NetworkError]。 */
-    fun get(url: String, desktopUa: Boolean = false, timeoutMs: Int = DEFAULT_TIMEOUT_MS): String {
+    /**
+     * 返回响应体文本；非 2xx 抛 [ArticleException.NetworkError]。
+     * 绑定协程取消：用户换文取消旧请求时，立即调 `call.cancel()` 中断底层 socket。
+     */
+    suspend fun get(
+        url: String,
+        desktopUa: Boolean = false,
+        timeoutMs: Int = DEFAULT_TIMEOUT_MS,
+    ): String = suspendCancellableCoroutine { cont ->
         // 不手动设 Accept-Encoding：交给 OkHttp 透明 gzip（与磁盘缓存配合也能正确处理），
         // readBytes 里保留 magic bytes 兜底。
         val request = Request.Builder()
@@ -92,26 +110,42 @@ object Http {
             .header("Accept", "*/*")
             .build()
 
-        return try {
-            clientFor(timeoutMs).newCall(request).execute().use { response ->
-                ensureSuccessful(response, url)
-                val bytes = readBytes(response)
-                if (bytes.isEmpty()) throw ArticleException.EmptyContent(url)
-                val text = decode(bytes, response.header("Content-Type"))
-                if (text.isBlank()) throw ArticleException.EmptyContent(url)
-                text
-            }
-        } catch (e: IOException) {
-            throw ArticleException.NetworkError(url, e)
-        } catch (e: ArticleException) {
-            throw e
-        } catch (e: Exception) {
-            throw ArticleException.NetworkError(url, e)
+        val call = clientFor(timeoutMs).newCall(request)
+        cont.invokeOnCancellation {
+            runCatching { call.cancel() }
         }
+
+        call.enqueue(object : Callback {
+            override fun onFailure(call: Call, e: IOException) {
+                if (cont.isCancelled) return
+                cont.resumeWithException(ArticleException.NetworkError(url, e))
+            }
+
+            override fun onResponse(call: Call, response: Response) {
+                try {
+                    val text = response.use { resp ->
+                        ensureSuccessful(resp, url)
+                        val bytes = readBytes(resp)
+                        if (bytes.isEmpty()) throw ArticleException.EmptyContent(url)
+                        val decoded = decode(bytes, resp.header("Content-Type"))
+                        if (decoded.isBlank()) throw ArticleException.EmptyContent(url)
+                        decoded
+                    }
+                    if (cont.isActive) cont.resume(text)
+                } catch (e: Throwable) {
+                    if (cont.isCancelled) return
+                    val wrapped = when (e) {
+                        is ArticleException -> e
+                        else -> ArticleException.NetworkError(url, e)
+                    }
+                    cont.resumeWithException(wrapped)
+                }
+            }
+        })
     }
 
     /** GET 并解析为 JSON。 */
-    fun getJson(url: String, timeoutMs: Int = DEFAULT_TIMEOUT_MS): JSONObject =
+    suspend fun getJson(url: String, timeoutMs: Int = DEFAULT_TIMEOUT_MS): JSONObject =
         JSONObject(get(url, timeoutMs = timeoutMs))
 
     private fun ensureSuccessful(response: Response, url: String) {
@@ -140,15 +174,11 @@ object Http {
     }
 
     private fun charsetOf(contentType: String?): String? =
-        contentType?.let {
-            Regex("charset\\s*=\\s*[\"']?([\\w-]+)", RegexOption.IGNORE_CASE)
-                .find(it)?.groupValues?.getOrNull(1)
-        }
+        contentType?.let { HEADER_CHARSET_REGEX.find(it)?.groupValues?.getOrNull(1) }
 
     /** 只扫描前 4KB 的 meta，避免对全文做正则。 */
     private fun metaCharset(bytes: ByteArray): String? {
         val head = String(bytes, 0, minOf(bytes.size, 4096), Charsets.ISO_8859_1)
-        return Regex("<meta[^>]+charset\\s*=\\s*[\"']?([\\w-]+)", RegexOption.IGNORE_CASE)
-            .find(head)?.groupValues?.getOrNull(1)
+        return META_CHARSET_REGEX.find(head)?.groupValues?.getOrNull(1)
     }
 }

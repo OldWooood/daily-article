@@ -17,15 +17,15 @@ class ZhihuSource : ArticleSource {
     override suspend fun fetchDaily(): Article {
         val list = stories()
         val idx = Math.floorMod(LocalDate.now().dayOfYear, list.size)
-        return detail(list[idx])
+        return tryPool(list, idx) { detail(it) }
     }
 
     override suspend fun fetchRandom(): Article {
         val list = stories()
-        return detail(list[Random.nextInt(list.size)])
+        return tryPool(list, Random.nextInt(list.size)) { detail(it) }
     }
 
-    private fun stories(): List<Story> {
+    private suspend fun stories(): List<Story> {
         val arr = Http.getJson("$BASE/latest").optJSONArray("stories")
             ?: throw ArticleException.ParseError(name, "列表字段缺失")
         val out = mutableListOf<Story>()
@@ -46,7 +46,7 @@ class ZhihuSource : ArticleSource {
         return out
     }
 
-    private fun detail(s: Story): Article {
+    private suspend fun detail(s: Story): Article {
         val body = Http.getJson("$BASE/${s.id}").optString("body")
         if (body.isBlank()) throw ArticleException.EmptyContent(name)
         val doc = Jsoup.parseBodyFragment(body, BASE)
@@ -62,7 +62,7 @@ class ZhihuSource : ArticleSource {
                         el.parents().any { it.hasClass("meta") || it.hasClass("author") }
                     if (decorative) continue
                     val src = el.attr("data-original").ifBlank { el.attr("abs:src") }
-                        .ifBlank { el.attr("src") }
+                        .ifBlank { el.attr("src") }.trim().upgradeHttps()
                     if (src.isNotBlank()) blocks.add(Block.Image(src))
                 }
 

@@ -7,9 +7,9 @@
         </trust-anchors>
     </base-config>
 
-    <!-- ONE·一个 官方接口只提供 HTTP，为其单独放行 -->
+    <!-- ONE·一个 官方接口及图片 CDN（v3/image.wufazhuce.com）只提供 HTTP，为其单独放行 -->
     <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="true">v3.wufazhuce.com</domain>
+        <domain includeSubdomains="true">wufazhuce.com</domain>
     </domain-config>
 
     <!-- debug 包允许用户 CA（Charles/Fiddler 抓包），release 不受影响 -->

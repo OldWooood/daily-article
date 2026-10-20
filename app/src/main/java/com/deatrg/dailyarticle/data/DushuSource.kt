@@ -22,10 +22,12 @@ class DushuSource : ArticleSource {
     override suspend fun fetchRandom(): Article = parse(CANDIDATES_RANDOM)
 
     /** 依次请求各候选入口，第一个解析成功的胜出。 */
-    private fun parse(candidates: List<Endpoint>): Article {
+    private suspend fun parse(candidates: List<Endpoint>): Article {
         var last: Throwable = ArticleException.NetworkError("$name 没有可用入口")
         for (e in candidates) {
-            val result = runCatching { parse(Http.get(e.url, desktopUa = e.desktopUa), e.url) }
+            val result = runCatchingCancellable {
+                parse(Http.get(e.url, desktopUa = e.desktopUa), e.url)
+            }
             result.onSuccess { return it }
             last = result.exceptionOrNull() ?: last
         }
@@ -49,7 +51,7 @@ class DushuSource : ArticleSource {
         val blocks = mutableListOf<Block>()
         for (el in body.select("h2, h3, p, img")) {
             when (el.tagName()) {
-                "img" -> el.attr("abs:src").ifEmpty { el.attr("src") }
+                "img" -> el.attr("abs:src").ifEmpty { el.attr("src") }.trim().upgradeHttps()
                     .takeIf { it.isNotBlank() }
                     ?.let { blocks.add(Block.Image(it)) }
 
@@ -60,15 +62,8 @@ class DushuSource : ArticleSource {
                     ?.let { blocks.add(Block.Para(it)) }
             }
         }
-        // 兜底：图片有时包在 div 里而不在直接子节点
-        if (blocks.none { it is Block.Image }) {
-            body.select("img").forEach {
-                val src = it.attr("abs:src").ifEmpty { it.attr("src") }
-                if (src.isNotBlank()) blocks.add(Block.Image(src))
-            }
-        }
         // 抓到页面但正文为空也算解析失败，必须抛异常进备源
-        if (blocks.isEmpty()) throw ArticleException.EmptyContent(name)
+        if (blocks.none { it is Block.Para }) throw ArticleException.EmptyContent(name)
         return Article(title.ifEmpty { "每日一读" }, author, blocks, name)
     }
 

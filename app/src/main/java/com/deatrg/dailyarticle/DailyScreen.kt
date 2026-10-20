@@ -18,7 +18,6 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
@@ -75,19 +74,21 @@ fun DailyScreen(vm: ArticleViewModel = viewModel()) {
                 }
 
                 is UiState.Done -> {
-                    // 按文章 key 隔离：换文时 LazyListState 全新创建，不会把旧文的
-                    // 滚动位置和已布局信息带到新文，否则进度条首帧会读到脏数据。
-                    key(s.article) {
-                        val listState = rememberLazyListState()
-                        // vm.show() 先设置恢复位置再发 Done，这里读到的是恢复后的值
-                        val restore by vm.scroll.collectAsStateWithLifecycle()
-                        val randomLoading by vm.randomLoading.collectAsStateWithLifecycle()
-
-                        // 冷启动时回到上次的位置。index 可能因为换了文章而越界，兜底回顶部。
-                        LaunchedEffect(s.article) {
-                            runCatching { listState.scrollToItem(restore.index, restore.offset) }
-                                .onFailure { listState.scrollToItem(0) }
+                    // 按展示序号 key 隔离：每次换文都创建全新 LazyListState（即便偶发抽中同篇也能回顶），
+                    // 且通过初始位置直接渲染到目标行，省去首帧先渲染顶部再 scrollToItem 跳转的二次布局。
+                    key(s.version) {
+                        val maxIndex = s.article.blocks.size + 1
+                        val initIndex = s.initialScroll.index.coerceIn(0, maxIndex)
+                        val initOffset = if (initIndex == s.initialScroll.index) {
+                            s.initialScroll.offset.coerceAtLeast(0)
+                        } else {
+                            0
                         }
+                        val listState = rememberLazyListState(
+                            initialFirstVisibleItemIndex = initIndex,
+                            initialFirstVisibleItemScrollOffset = initOffset,
+                        )
+                        val randomLoading by vm.randomLoading.collectAsStateWithLifecycle()
 
                         SaveScrollPosition(listState, s.article, vm::onScrolled)
 

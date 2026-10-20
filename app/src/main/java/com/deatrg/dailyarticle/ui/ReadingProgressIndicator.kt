@@ -4,26 +4,20 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.fillMaxHeight
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.layout.layout
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import com.deatrg.dailyarticle.data.Article
 import kotlin.math.roundToInt
@@ -40,45 +34,23 @@ import kotlin.math.roundToInt
  * 这里改为像素口径：见过的条目用真实高度，没见过的才按「已见平均」
  * 估算。新内容组成 / 图片加载撑高后总数自动变大，滑块会从底部退回来。
  *
- * 性能：滚动逐帧变化的只有「滑块偏移」，它在布局阶段通过
- * `Modifier.offset { }` 的 lambda 读取（deferred read），滚动时不触发
- * 重组、只走 layout；高度占比等低频值才参与重组。
+ * 性能：组合阶段只读取布尔值 `showBar`；滑块高度与纵向偏移全部下沉到
+ * `Modifier.layout` 阶段按实时 `progress.value` 计算，滚动全程零重组，
+ * 且不在每滚 1px 时通过 snapshotFlow 分配中间列表。
  */
 @Composable
 fun BoxScope.ReadingProgressIndicator(listState: LazyListState, article: Article) {
-    // 每篇文章独立一份：index -> 见过的最大高度。图片异步加载撑高后取最大，
-    // 总数只增不减，滑块不会抖。
-    val knownHeights = remember(article) { mutableStateMapOf<Int, Int>() }
-    // 布局每次变化都记录可见条目的真实高度：尾部内容懒组成后总数估算
-    // 自动更新，这正是旧实现缺的那一块。
-    LaunchedEffect(listState, article) {
-        snapshotFlowSizes(listState).collect { pairs ->
-            for ((index, size) in pairs) {
-                val prev = knownHeights[index]
-                if (prev == null || size > prev) knownHeights[index] = size
-            }
-        }
+    // 每篇文章独立一份：index -> 见过的最大高度。在 measure 内同步更新，避免
+    // snapshotFlow 每帧创建 Pair 列表及 SnapshotStateMap 二次触发重算。
+    val knownHeights = remember(listState, article) { HashMap<Int, Int>() }
+    val progress = remember(listState, article) {
+        derivedStateOf { measure(listState, knownHeights) }
     }
-    // 全量度量只算一次、被下面各派生状态复用；派生状态只在「自己这一项」
-    // 变化时才让读它的代码失效。
-    val progress = remember(listState, article) { derivedStateOf { measure(listState, knownHeights) } }
     // 一屏就能读完，不需要进度条（fraction 为负）
-    val showBar by remember(listState, article) { derivedStateOf { progress.value.fraction >= 0f } }
-    if (!showBar) return
-    val thumbRatio by remember(listState, article) { derivedStateOf { progress.value.thumbRatio } }
-    // 视口高度走派生状态：layoutInfo 每次测量都会更新，直接在组合里读会带来无谓重组
-    val viewportHeightPx by remember(listState) {
-        derivedStateOf { listState.layoutInfo.viewportSize.height }
+    val showBar by remember(listState, article) {
+        derivedStateOf { progress.value.fraction >= 0f }
     }
-
-    val density = LocalDensity.current
-    val trackHeightPx = viewportHeightPx.toFloat().coerceAtLeast(1f)
-    // 滑块高度 = 视口占比，并设下限保证可见
-    val minThumbPx = with(density) { 36.dp.toPx() }
-    val thumbHeightPx = (trackHeightPx * thumbRatio).coerceAtLeast(minThumbPx)
-        .coerceAtMost(trackHeightPx)
-    val travelPx = (trackHeightPx - thumbHeightPx).coerceAtLeast(0f)
-    val thumbHeightDp = with(density) { thumbHeightPx.toDp() }
+    if (!showBar) return
 
     Box(
         Modifier
@@ -89,10 +61,24 @@ fun BoxScope.ReadingProgressIndicator(listState: LazyListState, article: Article
     ) {
         Box(
             Modifier
-                // 布局阶段读进度：滚动逐帧只重新布局，不重组
-                .offset { IntOffset(0, (travelPx * progress.value.fraction).roundToInt()) }
-                .fillMaxWidth()
-                .height(thumbHeightDp)
+                // 布局阶段读取 progress：滚动及高度估算更新时只走 layout，零重组
+                .layout { measurable, constraints ->
+                    val p = progress.value
+                    val trackH = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+                    val minThumbPx = 36.dp.toPx()
+                    val thumbH = (trackH * p.thumbRatio)
+                        .coerceAtLeast(minThumbPx)
+                        .coerceAtMost(trackH)
+                        .roundToInt()
+                    val travelPx = (trackH - thumbH).coerceAtLeast(0f)
+                    val y = (travelPx * p.fraction.coerceIn(0f, 1f)).roundToInt()
+                    val placeable = measurable.measure(
+                        Constraints.fixed(constraints.maxWidth, thumbH)
+                    )
+                    layout(constraints.maxWidth, constraints.maxHeight) {
+                        placeable.place(0, y)
+                    }
+                }
                 .clip(RoundedCornerShape(50))
                 .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.85f))
         )
@@ -102,11 +88,20 @@ fun BoxScope.ReadingProgressIndicator(listState: LazyListState, article: Article
 /** 进度条度量：fraction 为负表示一屏能读完，不需要进度条。 */
 internal data class Progress(val fraction: Float, val thumbRatio: Float)
 
-private fun measure(listState: LazyListState, known: Map<Int, Int>): Progress {
+private fun measure(listState: LazyListState, known: MutableMap<Int, Int>): Progress {
     val info = listState.layoutInfo
     val items = info.visibleItemsInfo
     if (items.isEmpty() || info.viewportSize.height <= 0) return Progress(-1f, 0f)
-    val liveAvg = items.sumOf { it.size }.toFloat() / items.size
+    var sum = 0
+    for (item in items) {
+        val size = item.size
+        sum += size
+        val prev = known[item.index]
+        if (prev == null || size > prev) {
+            known[item.index] = size
+        }
+    }
+    val liveAvg = sum.toFloat() / items.size
     return computeProgress(
         totalItems = info.totalItemsCount,
         firstIndex = listState.firstVisibleItemIndex,
@@ -150,9 +145,3 @@ internal fun computeProgress(
         thumbRatio = (viewportH / totalPx).coerceIn(0f, 1f),
     )
 }
-
-/** 观察可见条目 (index, size) 的快照流；抽出来方便测试与复用。 */
-private fun snapshotFlowSizes(listState: LazyListState) =
-    snapshotFlow {
-        listState.layoutInfo.visibleItemsInfo.map { it.index to it.size }
-    }
