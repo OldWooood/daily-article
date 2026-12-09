@@ -34,8 +34,8 @@ android {
         applicationId = "com.deatrg.dailyarticle"
         minSdk = 26
         targetSdk = 37
-        versionCode = 8
-        versionName = "1.2.2"
+        versionCode = 9
+        versionName = "1.3.0"
     }
 
     // 签名配置：与作者其它项目共用同一个 keystore
