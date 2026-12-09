@@ -22,13 +22,16 @@ class ChinawriterSource : ArticleSource {
 
     override val name = "chinawriter.com.cn"
 
+    private val poolCache = PoolCache<String>(PoolCache.TTL_MS)
+
     override suspend fun fetchDaily(): Article {
-        val pool = pool()
-        return tryPool(pool, Math.floorMod(LocalDate.now().dayOfYear, pool.size)) { fetchDetail(it) }
+        val today = LocalDate.now()
+        val pool = poolCache.get { pool() }
+        return tryPool(pool, dayIndex(pool.size, today)) { fetchDetail(it) }
     }
 
     override suspend fun fetchRandom(): Article {
-        val pool = pool()
+        val pool = poolCache.get { pool() }
         return tryPool(pool, Random.nextInt(pool.size)) { fetchDetail(it) }
     }
 
@@ -47,8 +50,12 @@ class ChinawriterSource : ArticleSource {
         return out.toList()
     }
 
-    private suspend fun fetchDetail(url: String): Article {
-        val page = Jsoup.parse(Http.get(url, desktopUa = true), url)
+    private suspend fun fetchDetail(url: String): Article =
+        parseDetail(Http.get(url, desktopUa = true), url)
+
+    /** 纯解析（无网络），便于单测用 HTML 片段回归。 */
+    internal fun parseDetail(html: String, url: String): Article {
+        val page = Jsoup.parse(html, url)
         val title = page.selectFirst("h6.end_tit em")?.text()?.trim()
             ?: page.selectFirst("h1")?.text()?.trim()
             ?: page.title().substringBefore("--").trim()
@@ -59,26 +66,8 @@ class ChinawriterSource : ArticleSource {
         val body = page.selectFirst("div.end_article")
             ?: throw ArticleException.ParseError(name, "正文容器未找到")
 
-        val blocks = mutableListOf<Block>()
-        // 按 DOM 顺序遍历标题、段落与插图，保证图文在文中的位置不错乱
-        for (el in body.select("h2, h3, p, img")) {
-            when (el.tagName()) {
-                "img" -> {
-                    val src = el.attr("abs:src").ifEmpty { el.attr("src") }.trim().upgradeHttps()
-                    if (src.isNotBlank()) blocks.add(Block.Image(src, el.attr("alt").trim()))
-                }
-
-                "h2", "h3" -> el.text().trim().takeIf { it.isNotEmpty() }
-                    ?.let { blocks.add(Block.Subhead(it)) }
-
-                else -> {
-                    // 诗歌页一段内用 <br> 分行：按行拆成多段
-                    splitHtmlBrToParas(el.html()).forEach { blocks.add(Block.Para(it)) }
-                }
-            }
-        }
-        // 抓到页面但正文为空也算解析失败，必须抛异常进备源
-        if (blocks.none { it is Block.Para }) throw ArticleException.EmptyContent(name)
+        // 按 DOM 顺序遍历标题、段落与插图；诗歌页一段用 <br> 分行，splitBrToParas 按行拆段
+        val blocks = body.toArticleBlocks(splitBrToParas = true).requirePara(name)
         return Article(title.ifEmpty { "中国作家网" }, author, blocks, name)
     }
 
@@ -86,7 +75,7 @@ class ChinawriterSource : ArticleSource {
      * "来源：文艺报 | 胡学文 2026年09月11日08:58" 取竖线后、日期前的部分。
      * 有些页面没有作者，只有来源和日期，此时返回空（UI 会隐藏作者行）。
      */
-    private fun parseAuthor(info: String): String {
+    internal fun parseAuthor(info: String): String {
         var s = info.substringAfter("|", "").trim()
         if (s.isEmpty()) return ""
         s = s.replace(DATE_TAIL_REGEX, "").trim()

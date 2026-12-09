@@ -16,22 +16,25 @@ class GushiwenSource : ArticleSource {
 
     override val name = "gushiwen.cn"
 
+    private val poolCache = PoolCache<String>(PoolCache.TTL_MS)
+
     override suspend fun fetchDaily(): Article {
-        val pool = pool()
-        return tryPool(pool, Math.floorMod(LocalDate.now().dayOfYear, pool.size)) { fetchDetail(it) }
+        val today = LocalDate.now()
+        val pool = poolCache.get { poolWithRetry() }
+        return tryPool(pool, dayIndex(pool.size, today)) { fetchDetail(it) }
     }
 
     override suspend fun fetchRandom(): Article {
-        val pool = pool()
+        val pool = poolCache.get { poolWithRetry() }
         return tryPool(pool, Random.nextInt(pool.size)) { fetchDetail(it) }
     }
 
     /**
      * 诗文列表页的 /shiwenv_xxx.aspx 链接成池（约 10 首，少但稳定）。
      * 单点请求，失败重试 3 次（该站 CDN 偶发 5xx），指数退避。
-     * Http 层只补一次重试，这里的退避是唯一的延迟重试，不会相乘。
+     * Http 层只补一次重试，这里的退避是源级延迟重试。
      */
-    private suspend fun pool(): List<String> {
+    private suspend fun poolWithRetry(): List<String> {
         var last: Throwable = ArticleException.NetworkError(LIST)
         repeat(3) { attempt ->
             val result = runCatchingCancellable { parsePool() }
@@ -53,8 +56,12 @@ class GushiwenSource : ArticleSource {
         return out.toList()
     }
 
-    private suspend fun fetchDetail(url: String): Article {
-        val page = Jsoup.parse(Http.get(url, desktopUa = true, timeoutMs = 10_000), url)
+    private suspend fun fetchDetail(url: String): Article =
+        parseDetail(Http.get(url, desktopUa = true, timeoutMs = 10_000), url)
+
+    /** 纯解析（无网络），便于单测用 HTML 片段回归。 */
+    internal fun parseDetail(html: String, url: String): Article {
+        val page = Jsoup.parse(html, url)
         val title = page.selectFirst("h1")?.text()?.trim().orEmpty()
         // p.source：<a>阎选</a> <a>〔五代〕</a>
         val source = page.selectFirst("p.source")
@@ -66,8 +73,7 @@ class GushiwenSource : ArticleSource {
         val poem = page.selectFirst("div.contson")
             ?: throw ArticleException.ParseError(name, "正文容器未找到")
         // 原诗以 <br> 分行：按 br 切行，每行一段
-        val blocks = splitHtmlBrToParas(poem.html()).map { Block.Para(it) }
-        if (blocks.isEmpty()) throw ArticleException.EmptyContent(name)
+        val blocks = splitHtmlBrToParas(poem.html()).map { Block.Para(it) }.requirePara(name)
         return Article(title.ifBlank { "古诗文" }, author, blocks, name)
     }
 

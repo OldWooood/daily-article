@@ -12,16 +12,19 @@ class ZhihuSource : ArticleSource {
 
     override val name = "news-at.zhihu.com"
 
-    private data class Story(val id: String, val title: String, val hint: String)
+    internal data class Story(val id: String, val title: String, val hint: String)
+
+    /** 最新列表短时缓存：连续换文时不必每次重拉列表（详情仍按条目取）。 */
+    private val storiesCache = PoolCache<Story>(2 * 60 * 1000L)
 
     override suspend fun fetchDaily(): Article {
-        val list = stories()
-        val idx = Math.floorMod(LocalDate.now().dayOfYear, list.size)
-        return tryPool(list, idx) { detail(it) }
+        val today = LocalDate.now()
+        val list = storiesCache.get { stories() }
+        return tryPool(list, dayIndex(list.size, today)) { detail(it) }
     }
 
     override suspend fun fetchRandom(): Article {
-        val list = stories()
+        val list = storiesCache.get { stories() }
         return tryPool(list, Random.nextInt(list.size)) { detail(it) }
     }
 
@@ -49,31 +52,26 @@ class ZhihuSource : ArticleSource {
     private suspend fun detail(s: Story): Article {
         val body = Http.getJson("$BASE/${s.id}").optString("body")
         if (body.isBlank()) throw ArticleException.EmptyContent(name)
+        return parseDetail(body, s)
+    }
+
+    /**
+     * 纯解析（无网络），便于单测用 HTML 片段回归。
+     * 列表封面图不插入：它通常是头像或与正文首图重复，会把正文挤到屏幕外，
+     * 只保留正文里真正的内容插图（跳过作者头像、行内表情等装饰性小图）。
+     */
+    internal fun parseDetail(body: String, s: Story): Article {
         val doc = Jsoup.parseBodyFragment(body, BASE)
-
-        val blocks = mutableListOf<Block>()
-        // 列表封面图不插入：它通常是头像或与正文首图重复，会把正文挤到屏幕外。
-        // 只保留正文里真正的内容插图。
-        for (el in doc.select("p, h2, h3, img")) {
-            when (el.tagName()) {
-                "img" -> {
-                    // 跳过作者头像、行内表情等装饰性小图
-                    val decorative = el.hasClass("avatar") ||
-                        el.parents().any { it.hasClass("meta") || it.hasClass("author") }
-                    if (decorative) continue
-                    val src = el.attr("data-original").ifBlank { el.attr("abs:src") }
-                        .ifBlank { el.attr("src") }.trim().upgradeHttps()
-                    if (src.isNotBlank()) blocks.add(Block.Image(src))
-                }
-
-                "h2", "h3" -> el.text().trim().takeIf { it.isNotEmpty() }
-                    ?.let { blocks.add(Block.Subhead(it)) }
-
-                else -> el.text().trim().takeIf { it.isNotEmpty() }
-                    ?.let { blocks.add(Block.Para(it)) }
-            }
-        }
-        if (blocks.none { it is Block.Para }) throw ArticleException.EmptyContent(name)
+        val blocks = doc.toArticleBlocks(
+            selector = "p, h2, h3, img",
+            withCaption = false,
+            imageUrl = { el ->
+                el.attr("data-original").ifBlank { el.attr("abs:src") }.ifBlank { el.attr("src") }
+            },
+            imageFilter = { el ->
+                !(el.hasClass("avatar") || el.parents().any { it.hasClass("meta") || it.hasClass("author") })
+            },
+        ).requirePara(name)
         return Article(s.title.ifBlank { "知乎日报" }, s.hint, blocks, name)
     }
 

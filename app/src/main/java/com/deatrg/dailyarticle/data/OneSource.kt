@@ -9,34 +9,34 @@ import kotlin.random.Random
  * 内容库已冻结归档，接口不会再变，比爬 HTML 稳。
  * 列表 /api/channel/reading/more/{游标} 首屏游标 0，翻页游标取末条 id；
  * 详情 /api/essay/{item_id} 的 data.hp_content 为全文 HTML。
+ *
+ * 因为是明文 HTTP（源站只有 HTTP），返回的图片 URL 也统一在解析层升级 https
+ * （见 [Element.toArticleBlocks]），本站图片 CDN 支持 https。
  */
 class OneSource : ArticleSource {
 
     override val name = "wufazhuce.com"
 
-    private data class Item(val id: String, val title: String, val author: String)
+    internal data class Item(val id: String, val title: String, val author: String)
 
-    @Volatile
-    private var cachedPool: List<Item>? = null
+    /** 候选池进程内缓存（带 TTL 与单飞）：避免每次换文串行跑 3 次列表请求。 */
+    private val poolCache = PoolCache<Item>(PoolCache.TTL_MS)
 
     override suspend fun fetchDaily(): Article {
-        val pool = pool()
-        // 按 dayOfYear 取模，同一天命中同一篇
-        val idx = Math.floorMod(LocalDate.now().dayOfYear, pool.size)
-        return tryPool(pool, idx) { fetchEssay(it) }
+        val today = LocalDate.now()
+        val pool = poolCache.get { pool() }
+        return tryPool(pool, dayIndex(pool.size, today)) { fetchEssay(it) }
     }
 
     override suspend fun fetchRandom(): Article {
-        val pool = pool()
+        val pool = poolCache.get { pool() }
         return tryPool(pool, Random.nextInt(pool.size)) { fetchEssay(it) }
     }
 
     /**
      * 抓 3 页约 30 篇做候选池；单页失败不影响已有成果。
-     * ONE 内容库已冻结归档，进程内缓存候选池即可，避免每次换文串行跑 3 次列表请求。
      */
     private suspend fun pool(): List<Item> {
-        cachedPool?.let { if (it.isNotEmpty()) return it }
         val out = mutableListOf<Item>()
         var cursor = "0"
         var lastError: Throwable? = null
@@ -68,7 +68,7 @@ class OneSource : ArticleSource {
             cursor = nextCursor
         }
         if (out.isEmpty()) throw (lastError ?: ArticleException.EmptyContent(name))
-        return out.also { cachedPool = it }
+        return out
     }
 
     private suspend fun fetchEssay(item: Item): Article {
@@ -76,30 +76,19 @@ class OneSource : ArticleSource {
             ?: throw ArticleException.ParseError(name, "详情字段缺失: ${item.id}")
         val title = d.optString("hp_title").ifBlank { item.title }.ifBlank { "ONE·一个" }
         val author = d.optString("hp_author").ifBlank { item.author }
-        val content = d.optString("hp_content")
+        return parseEssay(d.optString("hp_content"), title, author)
+    }
 
-        val blocks = mutableListOf<Block>()
+    /** 纯解析（无网络），便于单测用 HTML 片段回归。 */
+    internal fun parseEssay(content: String, title: String, author: String): Article {
         // 传 baseUri 让 abs:src 能补全正文里的相对图片路径，并按文档流顺序提取段落与插图
         val body = Jsoup.parseBodyFragment(content, ESSAY_BASE)
-        for (el in body.select("h2, h3, p, img")) {
-            when (el.tagName()) {
-                "img" -> {
-                    val src = el.attr("abs:src").ifBlank { el.attr("src") }.trim()
-                    if (src.isNotBlank()) blocks.add(Block.Image(src, el.attr("alt").trim()))
-                }
-
-                "h2", "h3" -> el.text().trim().takeIf { it.isNotEmpty() }
-                    ?.let { blocks.add(Block.Subhead(it)) }
-
-                else -> el.text().trim().takeIf { it.isNotEmpty() }
-                    ?.let { blocks.add(Block.Para(it)) }
-            }
-        }
+        val blocks = body.toArticleBlocks().toMutableList()
         // hp_content 偶尔不用 <p> 包裹而直接用 <br> 分行，按 <br> 切分兜底
         if (blocks.none { it is Block.Para }) {
             splitHtmlBrToParas(content).forEach { blocks.add(Block.Para(it)) }
         }
-        if (blocks.none { it is Block.Para }) throw ArticleException.EmptyContent(name)
+        blocks.requirePara(name)
         return Article(title, author, blocks, name)
     }
 

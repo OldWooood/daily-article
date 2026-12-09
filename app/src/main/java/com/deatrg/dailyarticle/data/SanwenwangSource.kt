@@ -19,13 +19,16 @@ class SanwenwangSource : ArticleSource {
 
     override val name = "sanwenwang.com"
 
+    private val poolCache = PoolCache<String>(PoolCache.TTL_MS)
+
     override suspend fun fetchDaily(): Article {
-        val pool = pool()
-        return tryPool(pool, Math.floorMod(LocalDate.now().dayOfYear, pool.size)) { fetchDetail(it) }
+        val today = LocalDate.now()
+        val pool = poolCache.get { pool() }
+        return tryPool(pool, dayIndex(pool.size, today)) { fetchDetail(it) }
     }
 
     override suspend fun fetchRandom(): Article {
-        val pool = pool()
+        val pool = poolCache.get { pool() }
         return tryPool(pool, Random.nextInt(pool.size)) { fetchDetail(it) }
     }
 
@@ -62,8 +65,12 @@ class SanwenwangSource : ArticleSource {
         distinct
     }
 
-    private suspend fun fetchDetail(url: String): Article {
-        val page = Jsoup.parse(Http.get(url, desktopUa = true, timeoutMs = 10_000), url)
+    private suspend fun fetchDetail(url: String): Article =
+        parseDetail(Http.get(url, desktopUa = true, timeoutMs = 10_000), url)
+
+    /** 纯解析（无网络），便于单测用 HTML 片段回归。 */
+    internal fun parseDetail(html: String, url: String): Article {
+        val page = Jsoup.parse(html, url)
         val title = page.selectFirst("div.title h1")?.text()?.trim()
             ?: page.selectFirst("h1")?.text()?.trim().orEmpty()
         // div.info：日期 作者:<a>独自行走</a> …，取作者链接文本
@@ -73,25 +80,13 @@ class SanwenwangSource : ArticleSource {
             ?: throw ArticleException.ParseError(name, "正文容器未找到")
         // 去广告与隐藏 SEO 文案（left:-100000px 的灌水 span），否则混入正文
         body.select("script, .adcontent, .adsbygoogle, [style*=-100000], .share, .copyright, .tags").remove()
-        val blocks = mutableListOf<Block>()
-        for (el in body.select("h2, h3, p, img")) {
-            when (el.tagName()) {
-                "img" -> el.attr("abs:src").ifBlank { el.attr("src") }.trim().upgradeHttps()
-                    .takeIf { it.startsWith("http") }
-                    ?.let { blocks.add(Block.Image(it, el.attr("alt"))) }
-                "h2", "h3" -> el.text().trim().takeIf { it.isNotEmpty() }
-                    ?.let { blocks.add(Block.Subhead(it)) }
-                else -> {
-                    val text = el.text().trim()
-                    // 站内"首发散文网：https://…"宣传段与页脚来源重复，直接丢弃
-                    if (text.isEmpty() || text.startsWith("首发") ||
-                        "sanwenwang.com" in text || "sanwen.net" in text
-                    ) continue
-                    blocks.add(Block.Para(text))
-                }
-            }
-        }
-        if (blocks.none { it is Block.Para }) throw ArticleException.EmptyContent(name)
+        // 站内"首发散文网：https://…"宣传段与页脚来源重复，直接丢弃
+        val blocks = body.toArticleBlocks(
+            paraFilter = { text ->
+                !text.startsWith("首发") && "sanwenwang.com" !in text && "sanwen.net" !in text
+            },
+            imageFilter = { it.attr("abs:src").ifBlank { it.attr("src") }.trim().startsWith("http") },
+        ).requirePara(name)
         return Article(title.ifBlank { "散文网" }, author, blocks, name)
     }
 

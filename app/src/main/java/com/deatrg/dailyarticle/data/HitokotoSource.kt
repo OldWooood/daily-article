@@ -1,5 +1,9 @@
 package com.deatrg.dailyarticle.data
 
+import org.json.JSONObject
+import java.time.LocalDate
+import kotlin.random.Random
+
 /**
  * 最终保底：一言短句（v1.hitokoto.cn，独立域名）
  * 只要一句话，作为 Article 渲染，保证任何网络状况下都不白屏。
@@ -15,18 +19,20 @@ class HitokotoSource(
 
     override val name = "hitokoto.cn"
 
-    override suspend fun fetchDaily(): Article = fetch(pickByDay())
+    override suspend fun fetchDaily(): Article = fetch(pickByDay(LocalDate.now()))
 
     override suspend fun fetchRandom(): Article = fetch(types.random())
 
     /** 同一天同一类型，保证稳定。 */
-    private fun pickByDay(): String {
-        val idx = Math.floorMod(java.time.LocalDate.now().dayOfYear, types.size)
-        return types[idx]
-    }
+    private fun pickByDay(today: LocalDate): String = types[dayIndex(types.size, today)]
 
     private suspend fun fetch(type: String): Article {
         val o = Http.getJson("https://v1.hitokoto.cn/?c=$type&encode=json")
+        return parse(o)
+    }
+
+    /** 纯解析（无网络），便于单测。 */
+    internal fun parse(o: JSONObject): Article {
         val sentence = o.optString("hitokoto").trim()
         if (sentence.isEmpty()) throw ArticleException.EmptyContent(name)
         val from = o.optString("from").trim()

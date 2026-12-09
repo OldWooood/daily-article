@@ -1,7 +1,6 @@
 package com.deatrg.dailyarticle.data
 
 import org.jsoup.Jsoup
-import org.jsoup.nodes.Element
 
 /**
  * 主源：读书网 · 每日一读（dushu.com）
@@ -15,7 +14,7 @@ class DushuSource : ArticleSource {
     /**
      * www 站的证书链缺少中间证书，在较老的 Android（实测 Android 11）上
      * 会因「Trust anchor for certification path not found」握手失败。
-     * 因此按 [HOSTS] 顺序依次尝试：先桌面 UA 拿 www 站，再退到 m 站（移动 UA）。
+     * 因此按候选顺序依次尝试：先桌面 UA 拿 www 站，再退到 m 站（移动 UA）。
      */
     override suspend fun fetchDaily(): Article = parse(CANDIDATES_DAILY)
 
@@ -37,33 +36,19 @@ class DushuSource : ArticleSource {
     /**
      * @param baseUri 传给 Jsoup，使 `abs:src` 能把站点根相对路径（如 /img/x.jpg）
      *                正确补全为绝对 URL，否则相对图片会静默丢失。
+     * 纯解析（无网络），便于单测用 HTML 片段回归。
      */
-    private fun parse(html: String, baseUri: String): Article {
+    internal fun parse(html: String, baseUri: String): Article {
         val page = Jsoup.parse(html, baseUri)
         page.outputSettings().prettyPrint(false)
 
         val title = page.selectFirst("div.article-detail h1")?.text()?.trim()
             ?: page.selectFirst("h1")?.text()?.trim().orEmpty()
         val author = page.selectFirst(".article-info")?.text()?.trim().orEmpty()
-        val body: Element = page.selectFirst("div.text")
+        val body = page.selectFirst("div.text")
             ?: throw ArticleException.ParseError(name, "正文容器未找到")
 
-        val blocks = mutableListOf<Block>()
-        for (el in body.select("h2, h3, p, img")) {
-            when (el.tagName()) {
-                "img" -> el.attr("abs:src").ifEmpty { el.attr("src") }.trim().upgradeHttps()
-                    .takeIf { it.isNotBlank() }
-                    ?.let { blocks.add(Block.Image(it)) }
-
-                "h2", "h3" -> el.text().trim().takeIf { it.isNotEmpty() }
-                    ?.let { blocks.add(Block.Subhead(it)) }
-
-                else -> el.text().trim().takeIf { it.isNotEmpty() }
-                    ?.let { blocks.add(Block.Para(it)) }
-            }
-        }
-        // 抓到页面但正文为空也算解析失败，必须抛异常进备源
-        if (blocks.none { it is Block.Para }) throw ArticleException.EmptyContent(name)
+        val blocks = body.toArticleBlocks().requirePara(name)
         return Article(title.ifEmpty { "每日一读" }, author, blocks, name)
     }
 

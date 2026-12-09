@@ -17,6 +17,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.layout.layout
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.dp
 import com.deatrg.dailyarticle.data.Article
@@ -35,16 +36,17 @@ import kotlin.math.roundToInt
  * 估算。新内容组成 / 图片加载撑高后总数自动变大，滑块会从底部退回来。
  *
  * 性能：组合阶段只读取布尔值 `showBar`；滑块高度与纵向偏移全部下沉到
- * `Modifier.layout` 阶段按实时 `progress.value` 计算，滚动全程零重组，
- * 且不在每滚 1px 时通过 snapshotFlow 分配中间列表。
+ * `Modifier.layout` 阶段按实时 `progress.value` 计算，滚动全程零重组。
+ * 高度账本用增量总和维护（[HeightsTracker]），每帧只需扫一遍首项之前的下标，
+ * 不再每帧对全文条目重复求平均与总高。
  */
 @Composable
 fun BoxScope.ReadingProgressIndicator(listState: LazyListState, article: Article) {
-    // 每篇文章独立一份：index -> 见过的最大高度。在 measure 内同步更新，避免
-    // snapshotFlow 每帧创建 Pair 列表及 SnapshotStateMap 二次触发重算。
-    val knownHeights = remember(listState, article) { HashMap<Int, Int>() }
+    // 每篇文章独立一份：index -> 见过的最大高度 + 增量总和，避免每帧全量求和；
+    // 在 measure 内同步更新，避免 snapshotFlow 每帧创建中间列表及二次触发重算。
+    val tracker = remember(listState, article) { HeightsTracker() }
     val progress = remember(listState, article) {
-        derivedStateOf { measure(listState, knownHeights) }
+        derivedStateOf { measure(listState, tracker) }
     }
     // 一屏就能读完，不需要进度条（fraction 为负）
     val showBar by remember(listState, article) {
@@ -58,6 +60,8 @@ fun BoxScope.ReadingProgressIndicator(listState: LazyListState, article: Article
             .padding(end = 3.dp)
             .width(3.dp)
             .fillMaxHeight()
+            // 纯视觉辅助（正文顺序对读屏已完整），从无障碍树里排除，避免读到无意义的 3dp 色块
+            .clearAndSetSemantics { }
     ) {
         Box(
             Modifier
@@ -88,7 +92,25 @@ fun BoxScope.ReadingProgressIndicator(listState: LazyListState, article: Article
 /** 进度条度量：fraction 为负表示一屏能读完，不需要进度条。 */
 internal data class Progress(val fraction: Float, val thumbRatio: Float)
 
-private fun measure(listState: LazyListState, known: MutableMap<Int, Int>): Progress {
+/** 见过的条目高度账本：保留每条最大高度的同时增量维护总和， O(1) 取平均/总高。 */
+internal class HeightsTracker {
+    val known: MutableMap<Int, Int> = HashMap()
+    var knownSumPx: Long = 0L
+        private set
+
+    fun record(index: Int, size: Int) {
+        val prev = known[index]
+        if (prev == null) {
+            known[index] = size
+            knownSumPx += size
+        } else if (size > prev) {
+            known[index] = size
+            knownSumPx += (size - prev)
+        }
+    }
+}
+
+private fun measure(listState: LazyListState, tracker: HeightsTracker): Progress {
     val info = listState.layoutInfo
     val items = info.visibleItemsInfo
     if (items.isEmpty() || info.viewportSize.height <= 0) return Progress(-1f, 0f)
@@ -96,18 +118,17 @@ private fun measure(listState: LazyListState, known: MutableMap<Int, Int>): Prog
     for (item in items) {
         val size = item.size
         sum += size
-        val prev = known[item.index]
-        if (prev == null || size > prev) {
-            known[item.index] = size
-        }
+        tracker.record(item.index, size)
     }
     val liveAvg = sum.toFloat() / items.size
-    return computeProgress(
+    return computeProgressFromSums(
         totalItems = info.totalItemsCount,
         firstIndex = listState.firstVisibleItemIndex,
         offsetPx = listState.firstVisibleItemScrollOffset.toFloat(),
         viewportH = info.viewportSize.height.toFloat(),
-        known = known,
+        knownCount = tracker.known.size,
+        knownSumPx = tracker.knownSumPx.toFloat(),
+        knownHeight = { tracker.known[it] },
         liveAvg = liveAvg,
     )
 }
@@ -126,9 +147,30 @@ internal fun computeProgress(
     viewportH: Float,
     known: Map<Int, Int>,
     liveAvg: Float,
+): Progress = computeProgressFromSums(
+    totalItems = totalItems,
+    firstIndex = firstIndex,
+    offsetPx = offsetPx,
+    viewportH = viewportH,
+    knownCount = known.size,
+    knownSumPx = known.values.sumOf { it.toLong() }.toFloat(),
+    knownHeight = { known[it] },
+    liveAvg = liveAvg,
+)
+
+/** 同 [computeProgress]，但总高走增量总和，不再逐项遍历全文求和。 */
+internal fun computeProgressFromSums(
+    totalItems: Int,
+    firstIndex: Int,
+    offsetPx: Float,
+    viewportH: Float,
+    knownCount: Int,
+    knownSumPx: Float,
+    knownHeight: (Int) -> Int?,
+    liveAvg: Float,
 ): Progress {
     if (totalItems <= 1 || viewportH <= 0f) return Progress(-1f, 0f)
-    val seenAvg = if (known.isNotEmpty()) known.values.average().toFloat() else 0f
+    val seenAvg = if (knownCount > 0) knownSumPx / knownCount else 0f
     val avgH = when {
         seenAvg > 0f -> seenAvg
         liveAvg > 0f -> liveAvg
@@ -136,9 +178,8 @@ internal fun computeProgress(
     }
 
     var scrolledPx = offsetPx
-    for (i in 0 until firstIndex) scrolledPx += known[i]?.toFloat() ?: avgH
-    var totalPx = 0f
-    for (i in 0 until totalItems) totalPx += known[i]?.toFloat() ?: avgH
+    for (i in 0 until firstIndex) scrolledPx += knownHeight(i)?.toFloat() ?: avgH
+    val totalPx = knownSumPx + (totalItems - knownCount) * avgH
     if (totalPx <= viewportH) return Progress(-1f, 0f)
     return Progress(
         fraction = (scrolledPx / (totalPx - viewportH)).coerceIn(0f, 1f),

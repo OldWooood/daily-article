@@ -18,13 +18,16 @@ class DuwenzhangSource : ArticleSource {
 
     override val name = "duwenzhang.com"
 
+    private val poolCache = PoolCache<String>(PoolCache.TTL_MS)
+
     override suspend fun fetchDaily(): Article {
-        val pool = pool()
-        return tryPool(pool, Math.floorMod(LocalDate.now().dayOfYear, pool.size)) { fetchDetail(it) }
+        val today = LocalDate.now()
+        val pool = poolCache.get { pool() }
+        return tryPool(pool, dayIndex(pool.size, today)) { fetchDetail(it) }
     }
 
     override suspend fun fetchRandom(): Article {
-        val pool = pool()
+        val pool = poolCache.get { pool() }
         return tryPool(pool, Random.nextInt(pool.size)) { fetchDetail(it) }
     }
 
@@ -59,8 +62,12 @@ class DuwenzhangSource : ArticleSource {
         out.toList()
     }
 
-    private suspend fun fetchDetail(url: String): Article {
-        val page = Jsoup.parse(Http.get(url, timeoutMs = 10_000), url)
+    private suspend fun fetchDetail(url: String): Article =
+        parseDetail(Http.get(url, timeoutMs = 10_000), url)
+
+    /** 纯解析（无网络），便于单测用 HTML 片段回归。 */
+    internal fun parseDetail(html: String, url: String): Article {
+        val page = Jsoup.parse(html, url)
         val title = page.selectFirst("h1")?.text()?.trim().orEmpty()
         // td.author：作者：<a>朋谊</a> 来源：…；老文章作者链接常为空，退到纯文本正则
         val authorCell = page.selectFirst("td.author")
@@ -72,18 +79,11 @@ class DuwenzhangSource : ArticleSource {
         val body = page.selectFirst("div#wenzhangziti")
             ?: throw ArticleException.ParseError(name, "正文容器未找到")
         body.select("script").remove()
-        val blocks = mutableListOf<Block>()
-        // 站内用大写 <P>，Jsoup 会归一成小写，直接选 p 即可
-        for (el in body.select("p, img")) {
-            when (el.tagName()) {
-                "img" -> el.attr("abs:src").ifBlank { el.attr("src") }.trim().upgradeHttps()
-                    .takeIf { it.startsWith("http") }
-                    ?.let { blocks.add(Block.Image(it, el.attr("alt"))) }
-                else -> el.text().trim().takeIf { it.isNotEmpty() }
-                    ?.let { blocks.add(Block.Para(it)) }
-            }
-        }
-        if (blocks.none { it is Block.Para }) throw ArticleException.EmptyContent(name)
+        // 站内用大写 <P>，Jsoup 会归一成小写，直接选 p 即可（选择器 p, img 与原实现一致）
+        val blocks = body.toArticleBlocks(
+            selector = "p, img",
+            imageFilter = { it.attr("abs:src").ifBlank { it.attr("src") }.trim().startsWith("http") },
+        ).requirePara(name)
         return Article(title.ifBlank { "短文学" }, author, blocks, name)
     }
 
