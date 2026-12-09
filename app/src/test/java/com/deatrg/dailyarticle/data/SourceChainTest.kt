@@ -2,6 +2,7 @@ package com.deatrg.dailyarticle.data
 
 import java.time.LocalDate
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
@@ -12,11 +13,11 @@ import org.junit.Test
 private class FakeSource(
     override val name: String,
     private val calls: MutableList<String>,
-    private val result: () -> Article,
+    private val result: suspend () -> Article,
 ) : ArticleSource {
     override suspend fun fetchDaily(): Article = record()
     override suspend fun fetchRandom(): Article = record()
-    private fun record(): Article {
+    private suspend fun record(): Article {
         calls.add(name)
         return result()
     }
@@ -44,16 +45,18 @@ class SourceChainTest {
     @Test
     fun firstSuccessSkipsFailingSources() {
         val calls = mutableListOf<String>()
-        val sources = listOf(
-            FakeSource("bad1", calls) { throw ArticleException.NetworkError("bad1") },
-            FakeSource("good", calls) { articleFrom("good") },
-            FakeSource("bad2", calls) { throw ArticleException.NetworkError("bad2") },
-        )
+        // 按当天轮换起点把固定尝试顺序 [bad1, good, bad2] 放进数组，
+        // 这样断言不依赖运行日期（旧写法在轮换起点恰好是 good 时必失败）。
+        val start = Math.floorMod(LocalDate.now().dayOfYear, 3)
+        val slots = arrayOfNulls<FakeSource>(3)
+        slots[start] = FakeSource("bad1", calls) { throw ArticleException.NetworkError("bad1") }
+        slots[(start + 1) % 3] = FakeSource("good", calls) { articleFrom("good") }
+        slots[(start + 2) % 3] = FakeSource("bad2", calls) { throw ArticleException.NetworkError("bad2") }
+        val sources = slots.map { it!! }
         val article = runBlocking { SourceChain(sources).daily() }
         assertEquals("good", article.source)
         // 命中即停：good 之后不再尝试
-        assertEquals("good", calls.last())
-        assertTrue(calls.size in 2..3)
+        assertEquals(listOf("bad1", "good"), calls)
     }
 
     @Test
@@ -114,6 +117,40 @@ class SourceChainTest {
         val article = runBlocking { SourceChain(sources).random(excludeTitle = "旧文章") }
         assertEquals("新文章", article.title)
         assertEquals(2, calls.size)
+    }
+
+    @Test
+    fun chainTimeoutThrowsAggregateInsteadOfHanging() {
+        val calls = mutableListOf<String>()
+        val slow = FakeSource("slow", calls) {
+            delay(30_000)
+            articleFrom("slow")
+        }
+        val started = System.nanoTime()
+        assertThrows(ArticleException.AllSourcesFailed::class.java) {
+            runBlocking { SourceChain(listOf(slow), timeoutMs = 150).daily() }
+        }
+        val elapsedMs = (System.nanoTime() - started) / 1_000_000
+        assertTrue("超时应快速收敛而不是等满源的延迟: ${elapsedMs}ms", elapsedMs < 5_000)
+    }
+
+    @Test
+    fun randomGivesUpAfterRetriesWhenTitleAlwaysSame() {
+        val calls = mutableListOf<String>()
+        val sources = listOf(
+            FakeSource("s0", calls) {
+                Article(
+                    title = "旧文章",
+                    author = "作者",
+                    blocks = listOf(Block.Para("正文")),
+                    source = "s0",
+                )
+            }
+        )
+        val article = runBlocking { SourceChain(sources).random(excludeTitle = "旧文章") }
+        assertEquals("旧文章", article.title)
+        // 首次 + 再抽 2 次后放弃去重，返回最后一次结果（不再无限抽）
+        assertEquals(3, calls.size)
     }
 
     @Test

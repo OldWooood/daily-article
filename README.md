@@ -12,7 +12,7 @@
 - **随机换文**：读到文末点「读完了，随机一篇」；换文时老文章保留可读，顶部只露细进度条
 - **离线可读**：每日文章与上次在读自动缓存，全链失败也有兜底，永不白屏
 - **返回键退出只清阅读进度**：文章保留，下次从顶部开始；划掉后台则恢复原位置
-- 右侧阅读进度条（长度恒定不跳变），正文长按可复制
+- 右侧阅读进度条（长度恒定不跳变），正文长按可复制，文末可分享全文、看近 30 天历史缓存
 - 深色 / 浅色跟随系统（Android 12+ 动态取色），字号跟随系统
 
 ## 数据源
@@ -34,7 +34,7 @@
 
 ## 构建
 
-环境：Android Studio、JDK 17、minSdk 26。
+环境：Android Studio、JDK 17+、minSdk 26、compileSdk/targetSdk 37。
 
 ```bash
 ./gradlew :app:assembleDebug       # 打包
@@ -47,7 +47,8 @@ release 签名通过根目录 `key.properties` 配置（已 gitignore，不入�
 
 ```
 app/src/main/java/com/deatrg/dailyarticle/
-├── MainActivity.kt          # 入口 + 动态取色主题 + OkHttp 磁盘缓存安装
+├── MainActivity.kt          # 入口 + 动态取色主题（OkHttp 缓存安装在 App 里）
+├── DailyArticleApp.kt       # Application：装 OkHttp 磁盘缓存 + Coil 共用同一 client
 ├── DailyScreen.kt           # Compose 阅读页（进度条 / 全文选择 / 返回键）
 ├── ArticleViewModel.kt      # 状态机 + 缓存策略调用
 ├── di/
@@ -71,7 +72,8 @@ app/src/main/java/com/deatrg/dailyarticle/
 │   ├── SeventySecondsSource.kt  # 60 秒简报
 │   └── HitokotoSource.kt    # 一言
 └── ui/
-    ├── ArticleBody.kt               # 正文列表 + 随机按钮
+    ├── ArticleBody.kt               # 正文列表 + 随机按钮 + 分享
+    ├── HistoryScreen.kt             # 历史记录（近 30 天缓存列表）
     ├── ReadingProgressIndicator.kt  # 右侧进度条（像素口径）
     └── SaveScrollPosition.kt        # 阅读位置防抖落盘
 ```
@@ -83,6 +85,8 @@ app/src/main/java/com/deatrg/dailyarticle/
 - 每日取 `dayOfYear % 池大小`，保证同一天稳定同一篇文章；主源按天轮换，避免链首垄断。
 - 阅读位置只存 SharedPreferences（DB 只缓存文章），冷启动恢复上次位置；返回键退出清位置。
 - 取消不会被当成源失败：`CancellationException` 直接向上抛，换文后旧请求链立即停下。
+- 数据源链有 60 秒总超时：到点取消全部在途请求走缓存兜底，不会无限 Loading；列表池带 10 分钟缓存，连续换文不重拉列表页。
+- 旋转屏幕/切换深色不会丢阅读位置：列表状态可保存恢复，冷启动再叠加 SP 保存位置。
 
 ## License
 
