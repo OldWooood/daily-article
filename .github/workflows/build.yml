@@ -15,10 +15,13 @@ jobs:
           distribution: temurin
           java-version: '21'
 
-      - uses: android-actions/setup-android@v3
-
+      # 不用 setup-android 动作：其默认包列表仍含已下架的 legacy `tools`，在当前仓库里装不上。
+      # GitHub runner 已预装 Android SDK，这里只补 compileSdk 37.1 需要的平台与构建工具。
       - name: Install SDK packages for compileSdk 37.1
-        run: sdkmanager "platforms;android-37.1" "build-tools;37.0.0"
+        run: |
+          SDKMGR="$(command -v sdkmanager || echo "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager")"
+          yes | "$SDKMGR" --licenses >/dev/null || true
+          "$SDKMGR" "platforms;android-37.1" "build-tools;37.0.0"
 
       - uses: gradle/actions/setup-gradle@v4
 
